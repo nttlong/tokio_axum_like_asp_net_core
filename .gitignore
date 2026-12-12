@@ -1,0 +1,8 @@
+# Not part of the project
+/rust/
+/rust.zip
+/vs_BuildTools.exe
+/.cursor/
+
+# Build output
+target/

@@ -1,0 +1,5 @@
+error: `:id`: write path parameters as `{name}` (or `{*name}` for a wildcard)
+ --> tests/ui/colon_path_parameter.rs:3:16
+  |
+3 | #[route(path = "/users/:id", methods = [GET])]
+  |                ^^^^^^^^^^^^

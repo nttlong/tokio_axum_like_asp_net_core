@@ -1,0 +1,5 @@
+error: method `GET` is listed more than once
+ --> tests/ui/duplicate_method.rs:3:48
+  |
+3 | #[route(path = "/items", methods = [GET, POST, GET])]
+  |                                                ^^^

@@ -1,0 +1,62 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug erp",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--bin=erp",
+                    "--package=erp",
+                    "--manifest-path=${workspaceFolder}/erp/Cargo.toml"
+                ],
+                "filter": {
+                    "name": "erp",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}/erp"
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug core-server example-app",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--bin=example-app",
+                    "--package=example-app",
+                    "--manifest-path=${workspaceFolder}/core-server/Cargo.toml"
+                ],
+                "filter": {
+                    "name": "example-app",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}/core-server"
+        },
+        {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Debug core-server prototype",
+            "cargo": {
+                "args": [
+                    "build",
+                    "--bin=core-server",
+                    "--package=core-server",
+                    "--manifest-path=${workspaceFolder}/core-server/prototype/Cargo.toml"
+                ],
+                "filter": {
+                    "name": "core-server",
+                    "kind": "bin"
+                }
+            },
+            "args": [],
+            "cwd": "${workspaceFolder}/core-server/prototype"
+        }
+    ]
+}

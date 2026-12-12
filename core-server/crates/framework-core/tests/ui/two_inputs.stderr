@@ -1,0 +1,5 @@
+error: parameter `b` is neither injected nor a path parameter, and `a` is already the input DTO; a handler takes at most one input DTO
+  --> tests/ui/two_inputs.rs:14:23
+   |
+14 | async fn create(a: A, b: B) -> i32 {
+   |                       ^

@@ -1,0 +1,226 @@
+RUST BACKEND FRAMEWORK — SOFTWARE REQUIREMENTS SPECIFICATION
+Axum + Tokio + Procedural Macros + Dependency Injection
+
+1. OBJECTIVE
+Build a reusable Rust backend library with an ASP.NET Core-like developer experience. Application developers shall write typed DTOs, services and business handlers without directly managing Axum routing, HTTP extractors or TCP listeners.
+
+2. MANDATORY TECHNOLOGY AND CONSTRAINTS
+- Rust edition 2024, Axum, Tokio and Serde. Reuse Axum routing (matchit internally); do not implement a separate HTTP engine or scheduler.
+- Separate core and procedural macro crates; use syn, quote and proc-macro2.
+- No OS thread per request. Do not block asynchronous workers; use spawn_blocking or an appropriate dedicated executor for blocking work.
+- No unsafe code, Box::leak or artificial lifetime extension in framework-owned code to bypass the borrow checker.
+- Shared dependencies must be thread-safe; handler futures must satisfy Axum's Send requirements.
+
+3. DECLARATIVE CONTROLLER API
+The following is the required target API, not an existing implementation:
+
+#[route(
+    path = "/search",
+    methods = [GET, POST],
+    inject = [UserService, RoleService]
+)]
+pub async fn search(
+    input: SearchUserInput,
+    user_service: Arc<UserService>,
+    role_service: Arc<RoleService>,
+) -> SearchUserOutput {
+    let _ = role_service;
+    user_service.search(input).await
+}
+
+- Preserve the original function and its signature so tests can call it directly.
+- Generate separate HTTP adapters for each declared method and a route registration function (e.g. search_route()). Both adapters shall invoke the same original handler.
+- GET and DELETE default to query extraction; POST, PUT and PATCH default to JSON body extraction. Support explicit path parameter binding, e.g. /api/users/{id}.
+- Support route prefixes and multiple methods on one path.
+- Reject invalid methods, inconsistent injection declarations and duplicate method/path registrations with clear compile-time or router-build diagnostics.
+- Ordinary business handlers shall not require explicit complex lifetimes, Pin or boxed futures.
+- Support both DTO and Result<DTO, AppError> return types.
+
+4. DTO AND HTTP EXAMPLES
+
+#[derive(serde::Deserialize)]
+pub struct SearchUserInput {
+    pub name: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct SearchUserOutput {
+    pub id: i64,
+    pub name: String,
+}
+
+GET /api/users/search?name=Long
+
+POST /api/users/search
+Content-Type: application/json
+
+{"name":"Long"}
+
+Both requests shall return:
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"id":100,"name":"Long"}
+
+The sample service returns id 100 and echoes the input name. JSON property ordering is not significant. Successful responses shall use the appropriate HTTP status and media type; a 204 response shall have no body. Do not impose a custom success envelope.
+
+5. SERVER AND ROUTE GROUPS
+Target API example (factory signatures are illustrative and must be documented):
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut injector = Injector::new();
+    injector.add_scoped::<UserService>(|| UserService::new());
+    injector.add_singleton::<RoleService>(|| RoleService::new());
+
+    let mut server = Server::new("0.0.0.0", 8080);
+    server.use_injector(injector);
+    let mut route = Route::new("/api/users");
+    route.add_handler(search_route());
+    server.add_route(route);
+    server.run().await?;
+    Ok(())
+}
+
+- build_router() shall construct a fully configured, directly callable axum::Router without binding a socket. It may return Result to report configuration errors.
+- run() shall use the same router construction pipeline and bind the TCP listener. Support graceful shutdown.
+- Explicit route registration is sufficient; automatic controller discovery is not required.
+
+6. DEPENDENCY INJECTION
+- One root container per application; one isolated scope per request.
+- Singleton: one instance per root container, including concurrent resolution.
+- Scoped: one instance per request scope; different requests receive different instances.
+- Transient: a new instance on every resolution.
+- Support factories, constructor injection through factories, concrete types and trait objects. Permit test-specific registrations.
+- Detect missing registrations, dependency cycles and factory failures; report clear errors without request-time panics or deadlocks.
+- Do not hold synchronous lock guards across await or global locks while executing business logic.
+- Release request scope ownership on completion, failure or cancellation. Document that an escaped Arc extends the service lifetime until its final owner drops it.
+- Runtime reflection is not required.
+
+7. MOCKING AND DIRECT UNIT TESTING
+
+#[async_trait::async_trait]
+pub trait IUserService: Send + Sync {
+    async fn search(&self, input: SearchUserInput) -> SearchUserOutput;
+}
+
+#[route(path = "/search", methods = [GET, POST], inject = [IUserService])]
+pub async fn search_mockable(
+    input: SearchUserInput,
+    user_service: Arc<dyn IUserService>,
+) -> SearchUserOutput {
+    user_service.search(input).await
+}
+
+#[tokio::test]
+async fn test_search_direct() {
+    let service = Arc::new(MockUserService::new());
+    let result = search_mockable(
+        SearchUserInput { name: "Long".into() }, service,
+    ).await;
+    assert_eq!(result.id, 100);
+    assert_eq!(result.name, "Long");
+}
+
+Implement the mock in the example/test suite. No real database, network, router or listener is required for this test. Support async_trait or an equivalent object-safe asynchronous interface; document dynamic dispatch and boxed-future costs where applicable.
+
+8. IN-MEMORY HTTP INTEGRATION TESTING
+Use tower::ServiceExt::oneshot against the real production router pipeline with test dependencies. No TCP listener or network connection is permitted in these tests.
+
+use axum::{body::{Body, to_bytes}, http::{Request, StatusCode}};
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn test_search_post() {
+    let app = build_test_router();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/users/search")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"Long"}"#))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let body = to_bytes(response.into_body(), 65536).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json, serde_json::json!({"id":100,"name":"Long"}));
+}
+
+Implement the equivalent GET test using /api/users/search?name=Long and Body::empty().
+
+9. HTTP RESPONSE AND ERROR STANDARD (MANDATORY RFC 9457 COMPLIANCE)
+- RFC 9457 (Problem Details for HTTP APIs) compliance is a mandatory release gate, not an optional feature. The framework MUST implement RFC 9457, which obsoletes RFC 7807, together with RFC 9110 HTTP Semantics.
+- MUST implement a reusable ProblemDetails model and centralized error conversion. Problem type identifiers MUST be stable URI references; absolute URIs are preferred. For about:blank, the title SHOULD match the recommended HTTP status phrase (localized where appropriate). Consumers MUST NOT be required to parse detail to determine the problem type. Unknown extension members MUST be ignored by consumers. Extension members MUST NOT conflict with standard members.
+- The framework MUST document each custom problem type, its meaning, recommended HTTP status and extensions. Problem type URIs under framework control SHOULD resolve to human-readable documentation.
+- Error responses MUST NOT be wrapped in a custom JSON envelope. The Problem Details object MUST be the top-level JSON object.
+- Every framework-generated HTTP error response (4xx/5xx) with a body shall use Content-Type: application/problem+json, including routing failures, extractor rejections, middleware rejections, DI failures and application errors. Respect HTTP rules that prohibit a response body, including HEAD.
+- Centralize error conversion through AppError/IntoResponse and appropriate rejection adapters and fallbacks. Do not rely on Axum's default plain-text rejection bodies.
+- This framework's stricter problem schema requires type, title and status; detail and instance are optional. RFC 9457 itself does not require all these members. Use stable URI references for type, or about:blank for generic HTTP errors. Title is a stable human-readable summary; status must equal the actual HTTP status. Detail describes the occurrence safely. Instance, when present, is a URI reference identifying the occurrence.
+- Validation errors may include an errors extension mapping field names to arrays of messages. This is a framework convention, not a mandatory RFC field.
+- Never expose stack traces, secrets, SQL statements or internal exception details. Preserve protocol-required headers (e.g. Allow for 405 and WWW-Authenticate for 401 where applicable).
+- Support application-level and route-group middleware using Axum/Tower.
+
+Example:
+HTTP/1.1 400 Bad Request
+Content-Type: application/problem+json
+
+{
+  "type": "https://example.com/problems/validation-error",
+  "title": "Validation failed",
+  "status": 400,
+  "detail": "One or more input fields are invalid.",
+  "instance": "/problems/occurrences/12345",
+  "errors": {"name": ["Name is required."]}
+}
+
+The example URI domain is a placeholder; production problem types shall use documented stable identifiers.
+
+Required status mapping:
+400 — invalid query, malformed JSON or application validation failure
+401 — authentication required (when authentication middleware is enabled)
+403 — access denied (when authorization middleware is enabled)
+404 — route or resource not found
+405 — method not allowed (preserve Allow)
+409 — application conflict
+413 — request body exceeds configured limit
+415 — missing/unsupported JSON media type for JSON endpoints
+422 — syntactically valid JSON incompatible with the DTO
+500 — unexpected internal error or request-time DI failure
+
+The 400/422 distinction and validation extension are explicit framework policies, not universal RFC requirements. Transport failures before HTTP request processing, disconnected clients and failures after response headers are sent cannot always be converted to Problem Details. Full authentication provider implementation is outside initial scope.
+
+References:
+https://www.rfc-editor.org/rfc/rfc9457.html
+https://www.rfc-editor.org/rfc/rfc9110.html
+
+10. MANDATORY ACCEPTANCE CRITERIA
+AC01: cargo build --workspace and cargo build --workspace --release succeed.
+AC02: cargo test --workspace, cargo fmt --all -- --check and cargo clippy --workspace --all-targets -- -D warnings succeed.
+AC03: A runnable example uses the declared route macro; generated adapters and registration are functional, not pseudocode.
+AC04: GET and POST on the same path return the expected status, content type and JSON, invoking the same business function.
+AC05: Tests cover route prefixes, path parameters, remaining supported methods and duplicate registrations.
+AC06: Direct unit tests invoke the original handler with a mock trait implementation, without server, router or listener.
+AC07: GET and POST integration tests use Router.oneshot, assert status, headers and body, and do not bind ports or access real networks/databases.
+AC08 (MANDATORY RFC 9457 RELEASE GATE): Test every applicable error mapping in section 9. Verify a top-level Problem Details object without a custom envelope, valid URI references, documented custom problem types, about:blank title semantics and extension compatibility. Assert application/problem+json, parse the JSON, verify type/title/status, status consistency, validation extension where applicable and absence of sensitive information. Test routing fallbacks, extractor rejections, middleware short-circuiting and AppError conversion. Verify required HTTP headers and bodyless HEAD behavior.
+AC09: Concurrent singleton resolution returns the same instance (Arc::ptr_eq or instance ID); factory runs once on successful initialization.
+AC10: Scoped resolution returns the same instance within a request and different instances across requests. Drop-counter tests verify release after success, error and cancellation when no external owner remains.
+AC11: Transient resolution returns distinct instances on successive resolutions.
+AC12: Missing dependencies, cycles and factory failures produce documented errors without hangs or unexpected panics. Invalid macro declarations have compile-fail tests.
+AC13: Concurrent requests with distinct inputs show no cross-request state leakage.
+AC14: Framework source contains no unsafe code, Box::leak or thread-per-request implementation; sample async handlers contain no direct blocking I/O.
+AC15: A separate real-server smoke test verifies GET/POST over TCP and graceful shutdown. This is not a prerequisite for in-memory tests.
+AC16: README documents installation, handler declarations, DI lifecycle, mocking, middleware, Problem Details, testing and Arc/lifetime limitations.
+
+11. PERFORMANCE BENCHMARK AND ACCEPTANCE
+- Compare raw Axum and the framework on identical hardware, dependency versions, release settings, DTOs, payloads, services and responses.
+- Measure throughput, p50/p95/p99 latency, CPU, RSS memory and error rate at concurrency 1, 100, 1000 and 2000 where hardware permits.
+- Separate direct-handler, in-memory router and TCP HTTP benchmarks. Record environment, warm-up, measurement duration and at least three runs.
+- Report framework overhead against raw Axum. Do not substitute third-party framework benchmark results.
+- No numerical performance threshold has been agreed. Initial acceptance requires reproducible benchmarks and honest reporting; production performance limits must be agreed separately.
+
+12. DELIVERABLES AND SCOPE
+- Cargo workspace: framework-core, framework-macros, example-app; complete source, Cargo.lock for the demo workspace, README, tests, benchmark scripts and reports.
+- No TODO, unimplemented! or placeholder implementation in mandatory framework functionality.
+- Provide runnable examples and evidence for every acceptance criterion. Code snippets in this specification are target API contracts, not precompiled implementation.
+- Out of scope for the initial release: ORM, custom database drivers, full distributed tracing, complete authentication providers and automatic OpenAPI generation.

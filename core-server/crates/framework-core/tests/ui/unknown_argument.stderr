@@ -1,0 +1,5 @@
+error: unknown `route` argument `body`; expected `path`, `methods`, `inject` or `input`
+ --> tests/ui/unknown_argument.rs:3:43
+  |
+3 | #[route(path = "/items", methods = [GET], body = json)]
+  |                                           ^^^^

@@ -1,0 +1,5 @@
+error: route paths must start with `/`
+ --> tests/ui/invalid_path.rs:3:16
+  |
+3 | #[route(path = "users/:id", methods = [GET])]
+  |                ^^^^^^^^^^^
