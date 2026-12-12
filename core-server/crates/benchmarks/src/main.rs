@@ -400,7 +400,7 @@ async fn direct_task(app: App, service: Arc<UserService>, window: Window) -> Tas
 }
 
 fn request(i: usize) -> Request<Body> {
-    if i % 2 == 0 {
+    if i.is_multiple_of(2) {
         Request::get("/api/users/search?name=Long")
             .body(Body::empty())
             .unwrap()
@@ -503,7 +503,7 @@ async fn tcp_task(port: u16, task: usize, window: Window) -> TaskStats {
             continue;
         };
         i += 1;
-        let payload = if i % 2 == 0 {
+        let payload = if i.is_multiple_of(2) {
             GET_REQUEST
         } else {
             POST_REQUEST

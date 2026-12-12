@@ -16,10 +16,12 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn crate_sources(name: &str) -> Vec<(PathBuf, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join(name)
-        .join("src");
+    // framework-core is the workspace root package; the other crates live under `crates/`.
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = match name {
+        "framework-core" => workspace.join("src"),
+        other => workspace.join("crates").join(other).join("src"),
+    };
     let mut files = Vec::new();
     rust_files(&root, &mut files);
     assert!(!files.is_empty(), "no sources found for {name}");

@@ -20,7 +20,7 @@ pub async fn search(
 
 | Path | What it is |
 |---|---|
-| `crates/framework-core` | The library: server, routing, DI, extractors, Problem Details, auth hook. Re-exports the macro. |
+| `.` (root: `Cargo.toml`, `src/`, `tests/`) | `framework-core`, the library: server, routing, DI, extractors, Problem Details, auth hook. Re-exports the macro. |
 | `crates/framework-macros` | The `#[route]` procedural macro (`syn`, `quote`, `proc-macro2`). |
 | `crates/example-app` | Runnable sample API (`main.rs`) and the acceptance test suites (`tests/`). |
 | `crates/benchmarks` | Raw Axum vs framework benchmark harness and `reports/`. |
@@ -31,11 +31,20 @@ pub async fn search(
 Requirements: Rust **1.88 or newer** (edition 2024, let-chains). Tested with rustc 1.100 on
 Windows 11 (MSVC toolchain).
 
-Add the library to an application crate:
+Add the library to an application crate, pointing at this folder (the workspace root is the
+`framework-core` package):
+
+```sh
+cargo add framework-core --path ../core-server
+cargo add tokio --features full
+cargo add serde --features derive
+```
+
+which results in:
 
 ```toml
 [dependencies]
-framework-core = { path = "../framework-core" }   # or a git/registry source
+framework-core = { path = "../core-server" }        # or a git source
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"                                # only for async trait-object services
@@ -96,7 +105,7 @@ Invalid declarations are compile errors that point at the offending token. For e
 an unsupported method, a duplicate method, an `inject` entry without a parameter, an `Arc<T>`
 parameter missing from `inject`, a path parameter without an argument, two input DTOs, a
 non-`async` function, `:id` syntax, a path without a leading `/`, or an unknown argument.
-See `crates/framework-core/tests/ui/*.stderr` for the exact messages.
+See `tests/ui/*.stderr` for the exact messages.
 
 ## Server, route groups and router building
 
@@ -338,15 +347,15 @@ Where each acceptance criterion is covered:
 | AC02 | The three commands above |
 | AC03 | `crates/example-app/src/main.rs`, `handlers.rs` (`#[route]` on every endpoint) |
 | AC04 | `example-app/tests/http_routes.rs`: `get_and_post_call_the_same_handler`, `test_search_get`, `test_search_post` |
-| AC05 | `http_routes.rs` (prefixes, path parameters, PUT/PATCH/DELETE, input overrides), `framework-core/tests/routing_build.rs` (duplicates, conflicts) |
+| AC05 | `http_routes.rs` (prefixes, path parameters, PUT/PATCH/DELETE, input overrides), `tests/routing_build.rs` (duplicates, conflicts) |
 | AC06 | `example-app/tests/direct_handler.rs` |
 | AC07 | `http_routes.rs`: `test_search_post`, `test_search_get` |
-| AC08 | `example-app/tests/problem_details.rs` (every mapping, headers, HEAD, docs, no leaks), `framework-core/src/problem.rs` unit tests |
-| AC09–AC11 | `framework-core/tests/di.rs` |
+| AC08 | `example-app/tests/problem_details.rs` (every mapping, headers, HEAD, docs, no leaks), `src/problem.rs` unit tests |
+| AC09–AC11 | `tests/di.rs` |
 | AC10 (HTTP) | `example-app/tests/scope_lifecycle.rs` (success, error, cancellation, escaped `Arc`) |
-| AC12 | `di.rs` (missing, cycles, factory errors and panics), `framework-core/tests/compile_fail.rs` + `tests/ui/` |
+| AC12 | `di.rs` (missing, cycles, factory errors and panics), `tests/compile_fail.rs` + `tests/ui/` |
 | AC13 | `example-app/tests/concurrency.rs` |
-| AC14 | `framework-core/tests/source_policy.rs`; `#![forbid(unsafe_code)]` in every crate |
+| AC14 | `tests/source_policy.rs`; `#![forbid(unsafe_code)]` in every crate |
 | AC15 | `example-app/tests/tcp_smoke.rs` (loopback, port 0, graceful shutdown with an in-flight request) |
 | AC16 | This README |
 
@@ -364,6 +373,15 @@ p50/p95/p99 latency, CPU, peak RSS and error rate at concurrency 1/100/1000/2000
 and three runs per cell. See [`crates/benchmarks/reports/report.md`](crates/benchmarks/reports/report.md)
 for the latest results and environment. No performance threshold has been agreed; the numbers
 are reported as measured.
+
+Latest run (i7-12650H, 16 logical cores, Windows 11; medians of 3 runs, 0 errors in every
+cell):
+
+| Mode | Framework overhead vs raw Axum | What it measures |
+|---|---|---|
+| TCP HTTP/1.1 | −4% to +14% throughput; p50 within ±15% | What clients see. Network/HTTP cost dominates, so the difference is close to run-to-run noise. At c=1 the framework measured *faster* (−51%), which is noise, not a real gain. |
+| In-memory router | +28% to +37% throughput; p50 2.3 → 3.2 µs at c=1 | About 1 µs of pipeline work per request: request-scope allocation, DI resolution, response finalization. |
+| Direct handler | ±0% at c=1; +22% to +47% at c≥100 | The handler takes `Arc<T>` by value, so each call clones a shared `Arc`. Atomic reference-count contention across 16 threads costs ~0.4 µs; raw Axum's function takes `&T`. |
 
 ## Scope
 

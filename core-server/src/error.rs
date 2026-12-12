@@ -19,7 +19,10 @@ pub const INTERNAL_ERROR_DETAIL: &str =
 ///
 /// Any `std::error::Error` converts into an `AppError` with `?`: it becomes a generic
 /// `500 Internal Server Error`, and the original error is logged but not exposed.
-pub struct AppError {
+pub struct AppError(Box<Inner>);
+
+// Boxed so `Result<T, AppError>` stays one pointer wide on the error path.
+struct Inner {
     problem: ProblemDetails,
     headers: HeaderMap,
     source: Option<BoxError>,
@@ -28,11 +31,11 @@ pub struct AppError {
 impl AppError {
     /// Wraps an arbitrary Problem Details object.
     pub fn new(problem: ProblemDetails) -> Self {
-        Self {
+        Self(Box::new(Inner {
             problem,
             headers: HeaderMap::new(),
             source: None,
-        }
+        }))
     }
 
     /// An `about:blank` problem for `status`.
@@ -89,32 +92,32 @@ impl AppError {
             ProblemDetails::from_status(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_detail(INTERNAL_ERROR_DETAIL),
         );
-        error.source = Some(source.into());
+        error.0.source = Some(source.into());
         error
     }
 
     /// Adds a response header, e.g. `Allow` or `WWW-Authenticate`.
     #[must_use]
     pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
-        self.headers.append(name, value);
+        self.0.headers.append(name, value);
         self
     }
 
     /// Sets the problem's `instance` URI reference.
     #[must_use]
     pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
-        self.problem = self.problem.with_instance(instance);
+        self.0.problem = self.0.problem.clone().with_instance(instance);
         self
     }
 
     /// The Problem Details that will be sent.
     pub fn problem(&self) -> &ProblemDetails {
-        &self.problem
+        &self.0.problem
     }
 
     /// The HTTP status that will be sent.
     pub fn status(&self) -> StatusCode {
-        self.problem.status()
+        self.0.problem.status()
     }
 }
 
@@ -130,16 +133,21 @@ where
 impl fmt::Debug for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppError")
-            .field("problem", &self.problem)
-            .field("source", &self.source.as_ref().map(|s| s.to_string()))
+            .field("problem", &self.0.problem)
+            .field("source", &self.0.source.as_ref().map(|s| s.to_string()))
             .finish()
     }
 }
 
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({})", self.problem.title(), self.problem.status())?;
-        if let Some(detail) = self.problem.detail() {
+        write!(
+            f,
+            "{} ({})",
+            self.0.problem.title(),
+            self.0.problem.status()
+        )?;
+        if let Some(detail) = self.0.problem.detail() {
             write!(f, ": {detail}")?;
         }
         Ok(())
@@ -148,12 +156,13 @@ impl fmt::Display for AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        if let Some(source) = &self.source {
-            tracing::error!(error = %source, status = %self.problem.status(), "request failed");
+        let inner = *self.0;
+        if let Some(source) = &inner.source {
+            tracing::error!(error = %source, status = %inner.problem.status(), "request failed");
         }
-        let mut response = self.problem.into_response();
+        let mut response = inner.problem.into_response();
         let headers = response.headers_mut();
-        for (name, value) in &self.headers {
+        for (name, value) in &inner.headers {
             headers.append(name.clone(), value.clone());
         }
         response
