@@ -270,7 +270,30 @@ fn expand_controller(args: ControllerArgs, mut item: ItemStruct) -> syn::Result<
             "controller prefixes cannot contain path parameters; declare them in `#[route(path = ...)]`",
         ));
     }
-    let (policies, consumed) = take_policies(&mut item)?;
+    let (policies, mut consumed) = take_policies(&mut item)?;
+    let mut public = false;
+    let mut public_errors = Errors::default();
+    item.attrs.retain(|a| {
+        if attr_is(a, "public") {
+            if public {
+                public_errors.push(syn::Error::new_spanned(a, "`#[public]` is applied more than once"));
+            } else if !a.meta.require_path_only().is_ok() {
+                public_errors.push(syn::Error::new_spanned(a, "`#[public]` takes no arguments"));
+            }
+            public = true;
+            consumed.push(a.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if public && !policies.is_empty() {
+        public_errors.push(syn::Error::new(
+            item.ident.span(),
+            "a `#[public]` controller cannot also declare `#[authorize(...)]`; remove one of them",
+        ));
+    }
+    public_errors.finish()?;
     let markers = consumed_markers(&consumed);
     let di: Path = syn::parse_quote!(::unvs::di);
     let (item, generated) = expand_injectable(item, &di, "controller")?;
@@ -278,7 +301,23 @@ fn expand_controller(args: ControllerArgs, mut item: ItemStruct) -> syn::Result<
     let resource = args
         .resource
         .map_or_else(|| default_resource(name), |lit| lit.value());
-    let (security, checks) = policy_tokens(&policies);
+    let (security, checks) = policy_tokens(name, &policies);
+    let (public_item, public_check) = if public {
+        (
+            quote! { const PUBLIC: bool = true; },
+            quote! {
+                const _: () = {
+                    #[allow(unused_imports)]
+                    use ::unvs::web::security::__auth_probe::Fallback as _;
+                    if <::unvs::web::security::__auth_probe::Probe<#name>>::IS_AUTH {
+                        ::core::panic!("a `#[public]` controller cannot implement `AuthController`; remove `#[public]` or the impl");
+                    }
+                };
+            },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
     Ok(quote! {
         #item
         #generated
@@ -287,10 +326,12 @@ fn expand_controller(args: ControllerArgs, mut item: ItemStruct) -> syn::Result<
             const NAME: &'static str = ::core::stringify!(#name);
             const PREFIX: &'static str = #prefix;
             const RESOURCE: &'static str = #resource;
+            #public_item
             #security
         }
 
         #checks
+        #public_check
         #markers
     })
 }
@@ -313,6 +354,7 @@ pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
 enum InputMode {
     Query,
     Json,
+    Form,
 }
 
 struct RouteArgs {
@@ -364,10 +406,11 @@ impl Parse for RouteArgs {
                     input_mode = Some(match mode.to_string().as_str() {
                         "query" => InputMode::Query,
                         "json" => InputMode::Json,
+                        "form" => InputMode::Form,
                         _ => {
                             return Err(syn::Error::new(
                                 mode.span(),
-                                "`input` must be `query` or `json`",
+                                "`input` must be `query`, `json` or `form`",
                             ));
                         }
                     });
@@ -604,9 +647,14 @@ fn expand_routes(attr: TokenStream2, mut item: ItemImpl) -> syn::Result<TokenStr
         let mut privilege_attrs = Vec::new();
         let mut upload_attrs = Vec::new();
         let mut policy_attrs = Vec::new();
+        let mut public_attrs = Vec::new();
         let mut consumed_here = Vec::new();
         method.attrs.retain(|a| {
-            if a.path().is_ident("route") {
+            if attr_is(a, "public") {
+                public_attrs.push(a.clone());
+                consumed_here.push(a.clone());
+                false
+            } else if a.path().is_ident("route") {
                 found.push(a.clone());
                 consumed_here.push(a.clone());
                 false
@@ -638,15 +686,34 @@ fn expand_routes(attr: TokenStream2, mut item: ItemImpl) -> syn::Result<TokenStr
                 .iter()
                 .chain(upload_attrs.iter())
                 .chain(policy_attrs.iter())
+                .chain(public_attrs.iter())
                 .take(1)
             {
                 errors.push(syn::Error::new_spanned(
                     attr,
-                    "`#[privileges]`, `#[upload]` and route-level `#[authorize]` need a `#[route(...)]` on the same method",
+                    "`#[privileges]`, `#[upload]`, `#[public]` and route-level `#[authorize]` need a `#[route(...)]` on the same method",
                 ));
             }
             continue;
         }
+        if let Some(attr) = public_attrs.get(1) {
+            errors.push(syn::Error::new_spanned(attr, "`#[public]` is applied more than once"));
+            continue;
+        }
+        if let Some(attr) = public_attrs.first() {
+            if attr.meta.require_path_only().is_err() {
+                errors.push(syn::Error::new_spanned(attr, "`#[public]` takes no arguments"));
+                continue;
+            }
+            if let Some(conflict) = privilege_attrs.first().or(policy_attrs.first()) {
+                errors.push(syn::Error::new_spanned(
+                    conflict,
+                    "a `#[public]` route skips authentication, so it cannot also declare `#[privileges(...)]` or `#[authorize(...)]`",
+                ));
+                continue;
+            }
+        }
+        let is_public = !public_attrs.is_empty();
         if found.len() > 1 {
             errors.push(syn::Error::new_spanned(
                 &found[1],
@@ -717,8 +784,8 @@ fn expand_routes(attr: TokenStream2, mut item: ItemImpl) -> syn::Result<TokenStr
             }
         }
         let index = entries.len();
-        match expand_method(method, &args, upload.as_ref(), &policies, index) {
-            Ok((block, data_ty)) => {
+        match expand_method(method, &args, upload.as_ref(), &policies, index, is_public) {
+            Ok((block, data_ty, doc)) => {
                 if let Some(ty) = data_ty {
                     data_types.push((quote!(#ty).to_string(), ty));
                 }
@@ -741,6 +808,7 @@ fn expand_routes(attr: TokenStream2, mut item: ItemImpl) -> syn::Result<TokenStr
                         path: #path,
                         methods: &[#(#methods),*],
                         privileges: #privilege_tokens,
+                        doc: #doc,
                     }
                 };
                 let check = if policies.is_empty() && privileges.is_none() {
@@ -877,7 +945,8 @@ fn expand_method(
     upload: Option<&(Attribute, UploadArgs)>,
     policies: &[Type],
     index: usize,
-) -> syn::Result<(TokenStream2, Option<Type>)> {
+    is_public: bool,
+) -> syn::Result<(TokenStream2, Option<Type>, TokenStream2)> {
     let mut errors = Errors::default();
     let sig = &method.sig;
     if sig.asyncness.is_none() {
@@ -934,6 +1003,7 @@ fn expand_method(
     let mut input_param: Option<(Ident, Type)> = None;
     let mut context_param: Option<(Ident, Type, Option<Type>)> = None;
     let mut upload_param: Option<(Ident, Type)> = None;
+    let mut claims_params: Vec<(Ident, Type)> = Vec::new();
     for arg in sig.inputs.iter().skip(1) {
         let FnArg::Typed(typed) = arg else {
             continue;
@@ -976,6 +1046,10 @@ fn expand_method(
                 }
                 Err(error) => errors.push(error),
             }
+            continue;
+        }
+        if last_segment(ty, "Claims").is_some() {
+            claims_params.push((name, ty.clone()));
             continue;
         }
         if let Some(segment) = last_segment(ty, "UploadRequest") {
@@ -1043,7 +1117,7 @@ fn expand_method(
         && let Some((name, _)) = &input_param
         && methods
             .iter()
-            .any(|m| input_mode_for(args, &m.to_string()) == InputMode::Json)
+            .any(|m| input_mode_for(args, &m.to_string()) != InputMode::Query)
     {
         errors.push(syn::Error::new(
             stream.span(),
@@ -1108,6 +1182,9 @@ fn expand_method(
         Some((name, ty, _)) => quote! { #name: #ty, },
         None => quote! {},
     };
+    let claims_names = claims_params.iter().map(|(n, _)| n);
+    let claims_types = claims_params.iter().map(|(_, t)| t);
+    let context_extractor = quote! { #context_extractor #(#claims_names: #claims_types,)* };
     let upload_ty = format_ident!("__FwUploadSpec");
     let (upload_item, upload_extractor) = match (&upload_param, upload) {
         (Some((name, data)), Some((_, rules))) => {
@@ -1166,6 +1243,9 @@ fn expand_method(
             (Some((name, ty)), InputMode::Json) => quote! {
                 ::unvs::web::extract::JsonBody(#name): ::unvs::web::extract::JsonBody<#ty>,
             },
+            (Some((name, ty)), InputMode::Form) => quote! {
+                ::unvs::web::extract::FormBody(#name): ::unvs::web::extract::FormBody<#ty>,
+            },
         };
         endpoints.push(quote! {
             .endpoint(
@@ -1195,6 +1275,11 @@ fn expand_method(
         });
         quote! { .with_policies(::std::vec![#(#bindings),*]) }
     };
+    let public_tokens = if is_public {
+        quote! { .with_public() }
+    } else {
+        quote! {}
+    };
     let block = quote! {
         {
             #names_item
@@ -1206,11 +1291,174 @@ fn expand_method(
                     #body_mode
                     .with_endpoint(&__fw_endpoints[#index])
                     #policy_tokens
+                    #public_tokens
             );
         }
     };
+    let doc = operation_doc(
+        method,
+        args,
+        &methods,
+        &path_params,
+        input_param.as_ref().map(|(_, ty)| ty),
+        upload_param.as_ref().map(|(_, ty)| ty).zip(upload.map(|(_, u)| u)),
+    );
     let data_ty = context_param.and_then(|(_, _, data)| data);
-    Ok((block, data_ty))
+    Ok((block, data_ty, doc))
+}
+
+fn mentions_unprobeable(ty: &Type) -> bool {
+    let text = quote!(#ty).to_string();
+    text.contains("impl ") || text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == "Self" || w == "dyn")
+}
+
+fn schema_probe(ty: &Type) -> TokenStream2 {
+    if mentions_unprobeable(ty) {
+        return quote! { ::core::option::Option::None };
+    }
+    quote! {
+        ::core::option::Option::Some({
+            fn __fw_probe() -> ::core::option::Option<::unvs::web::openapi::SchemaFn> {
+                #[allow(unused_imports)]
+                use ::unvs::web::openapi::__probe::{HasSchema as _, NoSchema as _};
+                (&::unvs::web::openapi::__probe::Probe::<#ty>::new()).schema_fn()
+            }
+            __fw_probe as ::unvs::web::openapi::SchemaProbe
+        })
+    }
+}
+
+fn doc_lines(attrs: &[Attribute]) -> Vec<String> {
+    attrs
+        .iter()
+        .filter(|a| a.path().is_ident("doc"))
+        .filter_map(|a| match &a.meta {
+            Meta::NameValue(nv) => match &nv.value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) => Some(s.value().trim().to_owned()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn unwrap_result(ty: &Type) -> &Type {
+    if let Some(segment) = last_segment(ty, "Result")
+        && let PathArguments::AngleBracketed(args) = &segment.arguments
+        && let Some(GenericArgument::Type(inner)) = args.args.first()
+    {
+        return inner;
+    }
+    ty
+}
+
+fn operation_doc(
+    method: &ImplItemFn,
+    args: &RouteArgs,
+    methods: &[Ident],
+    path_params: &[(Ident, Type)],
+    input: Option<&Type>,
+    upload: Option<(&Type, &UploadArgs)>,
+) -> TokenStream2 {
+    let lines = doc_lines(&method.attrs);
+    let mut paragraphs = lines.splitn(2, |l| l.is_empty());
+    let summary = paragraphs.next().map(|p| p.join(" ")).unwrap_or_default();
+    let description = paragraphs.next().map(|p| p.join("\n")).unwrap_or_default();
+    let input_tokens = match input {
+        Some(ty) => schema_probe(ty),
+        None => quote! { ::core::option::Option::None },
+    };
+    let json_methods: Vec<String> = methods
+        .iter()
+        .map(ToString::to_string)
+        .filter(|m| input_mode_for(args, m) == InputMode::Json)
+        .collect();
+    let form_methods: Vec<String> = methods
+        .iter()
+        .map(ToString::to_string)
+        .filter(|m| input_mode_for(args, m) == InputMode::Form)
+        .collect();
+    let params = path_params.iter().map(|(name, ty)| {
+        let name = name.to_string();
+        let probe = if mentions_unprobeable(ty) {
+            quote! { { fn __fw_none() -> ::core::option::Option<::unvs::web::openapi::SchemaFn> { ::core::option::Option::None } __fw_none as ::unvs::web::openapi::SchemaProbe } }
+        } else {
+            quote! {
+                {
+                    fn __fw_probe() -> ::core::option::Option<::unvs::web::openapi::SchemaFn> {
+                        #[allow(unused_imports)]
+                        use ::unvs::web::openapi::__probe::{HasSchema as _, NoSchema as _};
+                        (&::unvs::web::openapi::__probe::Probe::<#ty>::new()).schema_fn()
+                    }
+                    __fw_probe as ::unvs::web::openapi::SchemaProbe
+                }
+            }
+        };
+        quote! { (#name, #probe) }
+    });
+    let (upload_data, upload_field, upload_groups) = match upload {
+        Some((data, rules)) => {
+            let field = rules
+                .data
+                .as_ref()
+                .map_or_else(|| "data".to_owned(), LitStr::value);
+            let groups = rules.groups.iter().map(|g| {
+                let name = g.name.to_string();
+                let name = name.trim_start_matches("r#").to_owned();
+                let required = g.min_count > 0;
+                let many = g.max_count > 1;
+                quote! { (#name, #required, #many) }
+            });
+            (schema_probe(data), field, quote! { &[#(#groups),*] })
+        }
+        None => (
+            quote! { ::core::option::Option::None },
+            "data".to_owned(),
+            quote! { &[] },
+        ),
+    };
+    let returned = match &method.sig.output {
+        ReturnType::Type(_, ty) => Some(ty.as_ref()),
+        ReturnType::Default => None,
+    };
+    let output = match returned {
+        Some(ty) => schema_probe(ty),
+        None => quote! { ::core::option::Option::None },
+    };
+    let success = returned.map(unwrap_result);
+    let status: u16 = match (&args.status, classify_return(&method.sig.output)) {
+        (Some(code), _) => code.base10_parse().unwrap_or(200),
+        (None, Return::Unit | Return::Result { unit_ok: true }) => 204,
+        _ if success.is_some_and(|t| last_segment(t, "NoContent").is_some()) => 204,
+        _ if success.is_some_and(|t| last_segment(t, "Created").is_some()) => 201,
+        _ => 200,
+    };
+    let content_type = match &args.content_type {
+        Some(ct) => ct.value(),
+        None if success.is_some_and(|t| last_segment(t, "FileResponse").is_some()) => {
+            "application/octet-stream".to_owned()
+        }
+        None => "application/json".to_owned(),
+    };
+    quote! {
+        ::unvs::web::openapi::OperationDoc {
+            summary: #summary,
+            description: #description,
+            input: #input_tokens,
+            json_methods: &[#(#json_methods),*],
+            form_methods: &[#(#form_methods),*],
+            path_params: &[#(#params),*],
+            upload_data: #upload_data,
+            upload_data_field: #upload_field,
+            upload_groups: #upload_groups,
+            output: #output,
+            status: #status,
+            content_type: #content_type,
+        }
+    }
 }
 
 fn parse_struct(item: TokenStream, macro_name: &str) -> syn::Result<ItemStruct> {
@@ -1307,9 +1555,29 @@ fn parse_policy_attrs(attrs: &[Attribute], scope: &str) -> syn::Result<Vec<Type>
     Ok(policies)
 }
 
-fn policy_tokens(policies: &[Type]) -> (TokenStream2, TokenStream2) {
+fn policy_tokens(name: &Ident, policies: &[Type]) -> (TokenStream2, TokenStream2) {
+    let probe = quote! {
+        {
+            #[allow(unused_imports)]
+            use ::unvs::web::security::__auth_probe::Fallback as _;
+            <::unvs::web::security::__auth_probe::Probe<#name>>::IS_AUTH
+        }
+    };
+    let auth = quote! {
+        fn auth_binding() -> ::core::option::Option<::unvs::web::security::PolicyBinding> {
+            #[allow(unused_imports)]
+            use ::unvs::web::security::__auth_probe::Fallback as _;
+            <::unvs::web::security::__auth_probe::Probe<#name>>::binding()
+        }
+    };
     if policies.is_empty() {
-        return (quote! {}, quote! {});
+        return (
+            quote! {
+                const AUTHENTICATES: bool = #probe;
+                #auth
+            },
+            quote! {},
+        );
     }
     let policy = |ty: &Type| {
         quote_spanned! { ty.span()=> <#ty as ::unvs::web::security::SecurityPolicy> }
@@ -1319,14 +1587,16 @@ fn policy_tokens(policies: &[Type]) -> (TokenStream2, TokenStream2) {
         quote_spanned! { ty.span()=> ::unvs::web::security::PolicyBinding::of::<#ty>() }
     });
     let items = quote! {
-        const AUTHENTICATES: bool = false #(|| #as_policy::AUTHENTICATES)*;
+        const AUTHENTICATES: bool = #probe #(|| #as_policy::AUTHENTICATES)*;
+
+        #auth
 
         fn policies() -> ::std::vec::Vec<::unvs::web::security::PolicyBinding> {
             ::std::vec![#(#bindings),*]
         }
     };
     let checks = quote! {
-        const _: () = ::unvs::web::security::__private::check_policies(&[
+        const _: () = ::unvs::web::security::__private::check_policies(#probe, &[
             #((#as_policy::AUTHENTICATES, #as_policy::REQUIRES_IDENTITY)),*
         ]);
     };
@@ -1429,6 +1699,35 @@ pub fn privileges(attr: TokenStream, item: TokenStream) -> TokenStream {
     )
     .to_compile_error();
     quote! { #error #item }.into()
+}
+
+#[proc_macro_attribute]
+pub fn public(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if is_consumed_marker(&attr) {
+        return item;
+    }
+    let original = TokenStream2::from(item.clone());
+    let message = "`#[public]` goes on a `#[controller]` struct or on a route method inside its `#[routes]` impl";
+    match syn::parse::<syn::Item>(item) {
+        Ok(syn::Item::Struct(mut item)) => {
+            let attr = TokenStream2::from(attr);
+            if !attr.is_empty() {
+                return syn::Error::new_spanned(attr, "`#[public]` takes no arguments")
+                    .to_compile_error()
+                    .into();
+            }
+            let Some(position) = item.attrs.iter().position(|a| attr_is(a, "controller")) else {
+                let error = syn::Error::new(Span::call_site(), message).to_compile_error();
+                return quote! { #error #original }.into();
+            };
+            item.attrs.insert(position + 1, syn::parse_quote!(#[public]));
+            quote! { #item }.into()
+        }
+        Ok(_) | Err(_) => {
+            let error = syn::Error::new(Span::call_site(), message).to_compile_error();
+            quote! { #error #original }.into()
+        }
+    }
 }
 
 #[proc_macro_attribute]
@@ -2098,11 +2397,164 @@ fn expand_dto(attr: TokenStream2, item: TokenStream) -> syn::Result<TokenStream2
         DtoDirection::Input => quote! { ::unvs::web::__private::serde::Deserialize },
         DtoDirection::Output => quote! { ::unvs::web::__private::serde::Serialize },
     };
+    let schema = dto_schema(&item);
     Ok(quote! {
         #[derive(#derives)]
         #[serde(crate = "::unvs::web::__private::serde")]
         #item
+        #schema
     })
+}
+
+fn serde_meta(attrs: &[Attribute]) -> (Option<String>, Option<String>, bool, bool) {
+    let mut rename = None;
+    let mut rename_all = None;
+    let mut skip = false;
+    let mut default = false;
+    for attr in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        let _ = attr.parse_nested_meta(|meta| {
+            let key = meta
+                .path
+                .get_ident()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            if meta.input.peek(Token![=]) {
+                let value = meta.value()?;
+                if let Ok(lit) = value.parse::<LitStr>() {
+                    match key.as_str() {
+                        "rename" => rename = Some(lit.value()),
+                        "rename_all" => rename_all = Some(lit.value()),
+                        "default" => default = true,
+                        _ => {}
+                    }
+                } else {
+                    let _: syn::Expr = value.parse()?;
+                }
+            } else if meta.input.peek(syn::token::Paren) {
+                let _content;
+                syn::parenthesized!(_content in meta.input);
+            } else {
+                match key.as_str() {
+                    "skip" | "skip_serializing" | "skip_deserializing" | "flatten" => skip = true,
+                    "default" => default = true,
+                    _ => {}
+                }
+            }
+            Ok(())
+        });
+    }
+    (rename, rename_all, skip, default)
+}
+
+fn split_words(name: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for part in name.split('_').filter(|p| !p.is_empty()) {
+        let mut current = String::new();
+        for c in part.chars() {
+            if c.is_uppercase() && !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            current.push(c);
+        }
+        if !current.is_empty() {
+            words.push(current);
+        }
+    }
+    words.into_iter().map(|w| w.to_lowercase()).collect()
+}
+
+fn apply_rename_all(name: &str, rule: Option<&str>) -> String {
+    let words = split_words(name);
+    let capitalize = |w: &String| {
+        let mut chars = w.chars();
+        chars
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+            .unwrap_or_default()
+    };
+    match rule {
+        Some("lowercase") => words.concat(),
+        Some("UPPERCASE") => words.concat().to_uppercase(),
+        Some("PascalCase") => words.iter().map(capitalize).collect(),
+        Some("camelCase") => words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| if i == 0 { w.clone() } else { capitalize(w) })
+            .collect(),
+        Some("snake_case") => words.join("_"),
+        Some("SCREAMING_SNAKE_CASE") => words.join("_").to_uppercase(),
+        Some("kebab-case") => words.join("-"),
+        Some("SCREAMING-KEBAB-CASE") => words.join("-").to_uppercase(),
+        _ => name.to_owned(),
+    }
+}
+
+fn is_option(ty: &Type) -> bool {
+    last_segment(ty, "Option").is_some()
+}
+
+fn dto_schema(item: &syn::Item) -> TokenStream2 {
+    let (ident, generics, attrs) = match item {
+        syn::Item::Struct(s) => (&s.ident, &s.generics, &s.attrs),
+        syn::Item::Enum(e) => (&e.ident, &e.generics, &e.attrs),
+        _ => return quote! {},
+    };
+    if !generics.params.is_empty() {
+        return quote! {};
+    }
+    let (_, container_rename_all, _, container_default) = serde_meta(attrs);
+    let name = ident.to_string();
+    let body = match item {
+        syn::Item::Struct(s) => match &s.fields {
+            Fields::Named(fields) => {
+                let entries = fields.named.iter().filter_map(|f| {
+                    let (rename, _, skip, default) = serde_meta(&f.attrs);
+                    if skip {
+                        return None;
+                    }
+                    let field = f.ident.as_ref()?.to_string();
+                    let field = field.trim_start_matches("r#");
+                    let key = rename.unwrap_or_else(|| {
+                        apply_rename_all(field, container_rename_all.as_deref())
+                    });
+                    let required = !is_option(&f.ty) && !default && !container_default;
+                    let probe = schema_probe(&f.ty);
+                    Some(quote! {
+                        (#key, (#probe).and_then(|p: ::unvs::web::openapi::SchemaProbe| p()), #required)
+                    })
+                });
+                quote! { ::unvs::web::openapi::object(registry, &[#(#entries),*]) }
+            }
+            Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                let probe = schema_probe(&fields.unnamed[0].ty);
+                quote! {
+                    (#probe)
+                        .and_then(|p: ::unvs::web::openapi::SchemaProbe| p())
+                        .map_or_else(::unvs::web::openapi::any, |f| f(registry))
+                }
+            }
+            _ => quote! { ::unvs::web::openapi::any() },
+        },
+        syn::Item::Enum(e) if e.variants.iter().all(|v| matches!(v.fields, Fields::Unit)) => {
+            let values = e.variants.iter().map(|v| {
+                let (rename, _, _, _) = serde_meta(&v.attrs);
+                rename.unwrap_or_else(|| {
+                    apply_rename_all(&v.ident.to_string(), container_rename_all.as_deref())
+                })
+            });
+            quote! { ::unvs::web::openapi::string_enum(&[#(#values),*]) }
+        }
+        _ => quote! { ::unvs::web::openapi::any() },
+    };
+    quote! {
+        impl ::unvs::web::openapi::ApiSchema for #ident {
+            fn schema(
+                registry: &mut ::unvs::web::openapi::SchemaRegistry,
+            ) -> ::unvs::web::__private::serde_json::Value {
+                registry.component(#name, |registry| { let _ = &registry; #body })
+            }
+        }
+    }
 }
 
 const CONSUMED_MARKER: &str = "__framework_consumed";

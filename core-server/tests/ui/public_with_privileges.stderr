@@ -1,0 +1,5 @@
+error: a `#[public]` route skips authentication, so it cannot also declare `#[privileges(...)]` or `#[authorize(...)]`
+  --> tests/ui/public_with_privileges.rs:10:5
+   |
+10 |     #[privileges(READ)]
+   |     ^^^^^^^^^^^^^^^^^^^

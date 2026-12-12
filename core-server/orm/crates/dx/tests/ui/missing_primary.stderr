@@ -1,0 +1,5 @@
+error: model requires primary_key
+ --> tests/ui/missing_primary.rs:4:8
+  |
+4 | struct User { name:String }
+  |        ^^^^

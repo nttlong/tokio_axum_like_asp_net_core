@@ -13,6 +13,7 @@ fn readme_examples_are_the_compiled_examples() {
         include_str!("../examples/readme_hello.rs"),
         include_str!("../examples/readme_products.rs"),
         include_str!("../examples/readme_files.rs"),
+        include_str!("../examples/readme_auth.rs"),
     ];
     assert_eq!(blocks.len(), examples.len());
     for (block, example) in blocks.iter().zip(examples) {

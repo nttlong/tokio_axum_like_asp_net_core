@@ -4,7 +4,7 @@ error: policy `Bearer` is already declared on this route
 21 |     #[authorize(Bearer)]
    |                 ^^^^^^
 
-error: `#[privileges]`, `#[upload]` and route-level `#[authorize]` need a `#[route(...)]` on the same method
+error: `#[privileges]`, `#[upload]`, `#[public]` and route-level `#[authorize]` need a `#[route(...)]` on the same method
   --> tests/ui/authorize_route_duplicate.rs:24:5
    |
 24 |     #[authorize(Bearer)]

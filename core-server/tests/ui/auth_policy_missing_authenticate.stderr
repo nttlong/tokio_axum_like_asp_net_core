@@ -13,6 +13,8 @@ note: if you're trying to build a new `Bearer`, consider using `Bearer::new` whi
 3 | #[auth_policy]
   | ^^^^^^^^^^^^^^
   = help: items from traits can only be used if the trait is implemented and in scope
-  = note: the following trait defines an item `authenticate`, perhaps you need to implement it:
-          candidate #1: `unvs::unvs_web::AuthenticationProvider`
+  = note: the following traits define an item `authenticate`, perhaps you need to implement one of them:
+          candidate #1: `unvs::unvs_web::AuthController`
+          candidate #2: `unvs::unvs_web::AuthMiddleware`
+          candidate #3: `unvs::unvs_web::AuthenticationProvider`
   = note: this error originates in the attribute macro `auth_policy` (in Nightly builds, run with -Z macro-backtrace for more info)

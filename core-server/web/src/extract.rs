@@ -14,7 +14,8 @@ use crate::error::AppError;
 use crate::problem::types;
 use axum::Json;
 use axum::extract::path::ErrorKind;
-use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::Form;
+use axum::extract::rejection::{FormRejection, JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use http::StatusCode;
 use http::request::Parts;
@@ -24,6 +25,43 @@ use std::marker::PhantomData;
 /// JSON request body (`Content-Type: application/json` required).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JsonBody<T>(pub T);
+
+/// Form body (`Content-Type: application/x-www-form-urlencoded` required).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FormBody<T>(pub T);
+
+impl<T, S> FromRequest<S> for FormBody<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Form::<T>::from_request(req, state).await {
+            Ok(Form(value)) => Ok(Self(value)),
+            Err(rejection) => Err(form_rejection(&rejection)),
+        }
+    }
+}
+
+pub fn form_rejection(rejection: &FormRejection) -> AppError {
+    match rejection {
+        FormRejection::InvalidFormContentType(_) => AppError::of_type(
+            &types::UNSUPPORTED_MEDIA_TYPE,
+            "Expected `Content-Type: application/x-www-form-urlencoded`.",
+        ),
+        FormRejection::FailedToDeserializeForm(e) => AppError::of_type(
+            &types::INVALID_QUERY,
+            format!("The query string is invalid: {}.", root_message(e)),
+        ),
+        FormRejection::FailedToDeserializeFormBody(e) => AppError::of_type(
+            &types::INVALID_REQUEST_BODY,
+            format!("The form body is invalid: {}.", root_message(e)),
+        ),
+        other => AppError::from_status(other.status()),
+    }
+}
 
 /// Query-string input.
 #[derive(Debug, Clone, Copy, Default)]

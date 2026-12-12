@@ -1,0 +1,29 @@
+{
+  "purpose": "Source snapshot for Rust AST specification; not implementation parity evidence",
+  "sources": [
+    {
+      "path": "D:\\bk\\gx\\dx\\sqlparser\\ast.go",
+      "sha256": "17d2eb76ecf387fa4425cfd04b71cc610f6a42ac5290edc7c1e3854edec983b5"
+    },
+    {
+      "path": "D:\\bk\\gx\\dx\\sqlparser2\\ast.go",
+      "sha256": "3470fd46bc5f28ffd1b80a674f6134bda60ddb7f0b3cd6b6739014c6ead96ad3"
+    },
+    {
+      "path": "D:\\bk\\gx\\dx\\sqlparser2\\token.go",
+      "sha256": "2523dd8018dd537b1e31b93eb0d8404b094241673fa456945a63b3df01da6819"
+    },
+    {
+      "path": "D:\\bk\\gx\\dx\\sqlparser2\\tracked_buffer.go",
+      "sha256": "d324ada53d42d6eb198223538828303eaf94006359aeee1931e00c2cfc993fc9"
+    },
+    {
+      "path": "D:\\bk\\gx\\dx\\sqlparser2\\parsed_query.go",
+      "sha256": "76c198960da52f90d87b956d1dd1577eb5656cd97e1cd6022bef338f3b2b752a"
+    },
+    {
+      "path": "D:\\bk\\gx\\dx\\syntax\\readme.md",
+      "sha256": "375307d20c74750f4911422646254c2fb28ac77395661abeac438d3565b69a57"
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+[package]
+name = "dx"
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100"
+
+[features]
+syntax = ["dep:dx-compiler"]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite"]
+servers = ["dep:postgres", "dep:tiberius", "dep:tokio", "dep:tokio-util", "dep:futures-util"]
+
+[dependencies]
+dx-compiler = { version = "0.1.0-alpha.1", path = "../dx-compiler", optional = true }
+dx-core = { version = "0.1.0-alpha.1", path = "../dx-core" }
+dx-macros = { version = "0.1.0-alpha.1", path = "../dx-macros" }
+rusqlite = { version = "0.43", features = ["bundled", "functions"], optional = true }
+postgres = { version = "0.19", optional = true }
+tiberius = { version = "0.12", default-features = false, features = ["tds73", "rustls"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"], optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+futures-util = { version = "0.3", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+url = "2"
+trybuild = "1"
+
+[[example]]
+name = "runtime_syntax"
+required-features = ["syntax", "sqlite"]

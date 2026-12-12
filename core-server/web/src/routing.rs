@@ -25,6 +25,7 @@ pub struct RouteHandler {
     pub(crate) endpoint: Option<&'static EndpointMetadata>,
     pub(crate) upload: bool,
     pub(crate) policies: Vec<crate::security::PolicyBinding>,
+    pub(crate) public: bool,
 }
 
 impl RouteHandler {
@@ -38,7 +39,18 @@ impl RouteHandler {
             endpoint: None,
             upload: false,
             policies: Vec::new(),
+            public: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_public(mut self) -> Self {
+        self.public = true;
+        self
+    }
+
+    pub fn is_public(&self) -> bool {
+        self.public
     }
 
     /// Adds the adapter for `method` (used by generated code).
@@ -139,9 +151,14 @@ pub trait Controller: unvs_di::Injectable {
     const PREFIX: &'static str;
     const RESOURCE: &'static str;
     const AUTHENTICATES: bool = false;
+    const PUBLIC: bool = false;
 
     fn policies() -> Vec<crate::security::PolicyBinding> {
         Vec::new()
+    }
+
+    fn auth_binding() -> Option<crate::security::PolicyBinding> {
+        None
     }
 }
 

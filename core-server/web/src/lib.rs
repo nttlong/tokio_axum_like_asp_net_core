@@ -6,6 +6,7 @@ pub mod context;
 pub mod error;
 pub mod extract;
 pub mod file;
+pub mod openapi;
 pub mod privilege;
 pub mod problem;
 pub mod response;
@@ -31,16 +32,17 @@ pub use privilege::{
     EndpointMetadata, GrantedPrivileges, Privilege, PrivilegeFlags, PrivilegeMatch,
     PrivilegeRequirement,
 };
+pub use openapi::{ApiKeyIn, ApiSchema, SwaggerLogin, SwaggerSettings};
 pub use problem::{ProblemDetails, ProblemType};
 pub use response::{Created, IntoApiResponse, NoContent};
 pub use routing::{Controller, RouteHandler, RouteInfo, Routes};
 pub use security::{
-    AuthError, AuthenticatedIdentity, AuthenticationProvider, AuthorizationProvider,
+    AuthController, AuthError, AuthMiddleware, Claims, IntoIdentity, AuthenticatedIdentity, AuthenticationProvider, AuthorizationProvider,
     AuthorizationRequest, PolicyRequest, SecurityPolicy,
 };
 pub use server::{Application, BuildError, ContextServer, Group, Server, ServerError};
 pub use unvs_macros::{
-    auth_policy, authorize, controller, dto, injectable, privileges, route, routes, upload,
+    auth_policy, authorize, controller, dto, injectable, privileges, public, route, routes, upload,
 };
 pub use upload::{
     UploadFile, UploadFileCollection, UploadRequest, UploadScanner, UploadSettings, UploadStats,
@@ -48,18 +50,19 @@ pub use upload::{
 
 pub mod prelude {
     pub use crate::{
-        AppError, AuthenticatedIdentity, AuthenticationProvider, AuthorizationProvider, BodyMode,
+        AppError, AuthController, AuthMiddleware, AuthenticatedIdentity, Claims, IntoIdentity, AuthenticationProvider, AuthorizationProvider, BodyMode,
         Config, ContextInitializer, ContextServer, Controller, Created, Factory, FileResponse,
         Identity, Injectable, LocalFile, MemoryFile, NoContent, Privilege, PrivilegeFlags,
         ProblemDetails, RequestContext, RequestContextAccessor, Routes, Server, UploadFile,
         UploadFileCollection, UploadRequest, ValidationErrors, auth_policy, authorize, bind,
-        controller, dto, injectable, privileges, provide, route, routes, upload,
+        controller, dto, injectable, privileges, provide, public, route, routes, upload,
     };
     pub use std::sync::Arc;
 }
 
 #[doc(hidden)]
 pub mod __private {
+    pub use serde_json;
     pub use crate::response::IntoApiResponse;
     pub use axum::response::Response;
     pub use axum::routing;

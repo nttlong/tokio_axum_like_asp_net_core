@@ -6,6 +6,8 @@ use http::{HeaderValue, header};
 use serde_json::{Map, Value};
 use std::any::TypeId;
 use std::fmt;
+use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use unvs_di::{BoxFuture, DiError, Graph};
 
@@ -228,6 +230,207 @@ impl From<AuthError> for AppError {
     }
 }
 
+fn authorization(context: &RequestContextInner) -> Result<Option<(&str, &str)>, AuthError> {
+    let mut values = context.headers().get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(AuthError::InvalidRequest(
+            "more than one Authorization header",
+        ));
+    }
+    let value = value
+        .to_str()
+        .map_err(|_| AuthError::InvalidRequest("the header is not visible ASCII"))?;
+    let (scheme, rest) = value
+        .split_once(' ')
+        .ok_or(AuthError::InvalidRequest("expected `<scheme> <credentials>`"))?;
+    Ok(Some((scheme, rest.trim_start_matches(' '))))
+}
+
+pub fn authorization_scheme(context: &RequestContextInner) -> Option<String> {
+    authorization(context)
+        .ok()
+        .flatten()
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.trim_end_matches('=').bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buffer >> bits) & 0xFF).ok()?);
+        }
+    }
+    Some(out)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BasicCredentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for BasicCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BasicCredentials")
+            .field("username", &self.username)
+            .field("password", &"***")
+            .finish()
+    }
+}
+
+pub fn basic_credentials(context: &RequestContextInner) -> Result<BasicCredentials, AuthError> {
+    let (scheme, encoded) = authorization(context)?.ok_or(AuthError::MissingCredentials)?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return Err(AuthError::InvalidRequest("expected `Basic <credentials>`"));
+    }
+    if encoded.len() > MAX_TOKEN_LENGTH {
+        return Err(AuthError::InvalidRequest("the credentials are too long"));
+    }
+    let decoded = base64_decode(encoded)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or(AuthError::InvalidRequest("the basic credentials are not valid base64 UTF-8"))?;
+    let (username, password) = decoded
+        .split_once(':')
+        .ok_or(AuthError::InvalidRequest("the basic credentials have no `:`"))?;
+    Ok(BasicCredentials {
+        username: username.to_owned(),
+        password: password.to_owned(),
+    })
+}
+
+pub fn api_key<'a>(
+    context: &'a RequestContextInner,
+    name: &str,
+    location: crate::openapi::ApiKeyIn,
+) -> Option<&'a str> {
+    match location {
+        crate::openapi::ApiKeyIn::Header => context
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok()),
+        crate::openapi::ApiKeyIn::Query => context.query_param(name),
+        crate::openapi::ApiKeyIn::Cookie => context.cookie(name),
+    }
+    .filter(|v| !v.is_empty() && v.len() <= MAX_TOKEN_LENGTH)
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct TokenRequest {
+    pub grant_type: String,
+    pub username: Option<String>,
+    pub password: Option<crate::config::Secret>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<crate::config::Secret>,
+    pub scope: Option<String>,
+    pub code: Option<String>,
+    pub redirect_uri: Option<String>,
+    pub code_verifier: Option<String>,
+    pub refresh_token: Option<crate::config::Secret>,
+}
+
+impl TokenRequest {
+    pub fn scopes(&self) -> Vec<&str> {
+        self.scope
+            .as_deref()
+            .map(|s| s.split_whitespace().collect())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub token_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl TokenResponse {
+    pub fn bearer(access_token: impl Into<String>) -> Self {
+        Self {
+            access_token: access_token.into(),
+            token_type: "Bearer".to_owned(),
+            expires_in: None,
+            refresh_token: None,
+            scope: None,
+        }
+    }
+
+    #[must_use]
+    pub fn expires_in(mut self, seconds: u64) -> Self {
+        self.expires_in = Some(seconds);
+        self
+    }
+
+    #[must_use]
+    pub fn refresh_token(mut self, token: impl Into<String>) -> Self {
+        self.refresh_token = Some(token.into());
+        self
+    }
+}
+
+impl crate::openapi::ApiSchema for TokenRequest {
+    fn schema(registry: &mut crate::openapi::SchemaRegistry) -> Value {
+        let text: Option<crate::openapi::SchemaFn> = Some(<String as crate::openapi::ApiSchema>::schema);
+        registry.component("TokenRequest", |registry| {
+            crate::openapi::object(
+                registry,
+                &[
+                    ("grant_type", text, true),
+                    ("username", text, false),
+                    ("password", text, false),
+                    ("client_id", text, false),
+                    ("client_secret", text, false),
+                    ("scope", text, false),
+                    ("code", text, false),
+                    ("redirect_uri", text, false),
+                    ("code_verifier", text, false),
+                    ("refresh_token", text, false),
+                ],
+            )
+        })
+    }
+}
+
+impl crate::openapi::ApiSchema for TokenResponse {
+    fn schema(registry: &mut crate::openapi::SchemaRegistry) -> Value {
+        let text: Option<crate::openapi::SchemaFn> = Some(<String as crate::openapi::ApiSchema>::schema);
+        let number: Option<crate::openapi::SchemaFn> = Some(<u64 as crate::openapi::ApiSchema>::schema);
+        registry.component("TokenResponse", |registry| {
+            crate::openapi::object(
+                registry,
+                &[
+                    ("access_token", text, true),
+                    ("token_type", text, true),
+                    ("expires_in", number, false),
+                    ("refresh_token", text, false),
+                    ("scope", text, false),
+                ],
+            )
+        })
+    }
+}
+
 pub fn bearer_token(context: &RequestContextInner) -> Result<&str, AuthError> {
     let mut values = context.headers().get_all(header::AUTHORIZATION).iter();
     let Some(value) = values.next() else {
@@ -274,6 +477,149 @@ pub trait AuthenticationProvider: Send + Sync {
         &'a self,
         context: &'a RequestContext,
     ) -> BoxFuture<'a, Result<AuthenticatedIdentity, AppError>>;
+}
+
+pub trait IntoIdentity {
+    fn identity(&self) -> AuthenticatedIdentity;
+}
+
+impl IntoIdentity for AuthenticatedIdentity {
+    fn identity(&self) -> AuthenticatedIdentity {
+        self.clone()
+    }
+}
+
+pub trait AuthController: Send + Sync + 'static {
+    type Claims: IntoIdentity + Send + Sync + 'static;
+
+    fn authenticate(
+        &self,
+        context: &RequestContext,
+    ) -> impl Future<Output = Result<Self::Claims, AppError>> + Send;
+}
+
+pub struct Claims<T>(pub Arc<T>);
+
+impl<T> Clone for Claims<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Claims<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<T> std::ops::Deref for Claims<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T, S> axum::extract::FromRequestParts<S> for Claims<T>
+where
+    T: Send + Sync + 'static,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        parts
+            .extensions
+            .get::<RequestContext>()
+            .and_then(|context| context.claims::<T>())
+            .map(Claims)
+            .ok_or_else(|| AuthError::MissingCredentials.into())
+    }
+}
+
+struct ControllerAuth<C>(Arc<C>);
+
+impl<C: AuthController> ErasedPolicy for ControllerAuth<C> {
+    fn evaluate<'a>(&'a self, context: &'a RequestContext) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let claims = self.0.authenticate(context).await?;
+            if context.install_identity(claims.identity()) && context.set_claims(claims) {
+                Ok(())
+            } else {
+                Err(AppError::internal(PolicyContractViolation(
+                    "an identity is already installed for this request",
+                )))
+            }
+        })
+    }
+}
+
+pub trait AuthMiddleware: Send + Sync + 'static {
+    type Claims: IntoIdentity + Send + Sync + 'static;
+
+    fn authenticate(
+        &self,
+        context: &RequestContext,
+    ) -> impl Future<Output = Result<Self::Claims, AppError>> + Send;
+}
+
+struct MiddlewareAuth<A>(Arc<A>);
+
+impl<A: AuthMiddleware> ErasedPolicy for MiddlewareAuth<A> {
+    fn evaluate<'a>(&'a self, context: &'a RequestContext) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move {
+            let claims = self.0.authenticate(context).await?;
+            if context.install_identity(claims.identity()) && context.set_claims(claims) {
+                Ok(())
+            } else {
+                Err(AppError::internal(PolicyContractViolation(
+                    "an identity is already installed for this request",
+                )))
+            }
+        })
+    }
+}
+
+fn resolve_middleware_auth<A: AuthMiddleware>(
+    graph: &Graph,
+) -> Result<Arc<dyn ErasedPolicy>, DiError> {
+    let middleware = graph.get::<A>()?;
+    Ok(Arc::new(MiddlewareAuth(middleware)))
+}
+
+fn resolve_controller_auth<C: AuthController>(
+    graph: &Graph,
+) -> Result<Arc<dyn ErasedPolicy>, DiError> {
+    let controller = graph.get::<C>()?;
+    Ok(Arc::new(ControllerAuth(controller)))
+}
+
+#[doc(hidden)]
+pub mod __auth_probe {
+    use super::{AuthController, PhantomData, PolicyBinding};
+
+    pub struct Probe<T>(PhantomData<T>);
+
+    impl<T: AuthController> Probe<T> {
+        pub const IS_AUTH: bool = true;
+
+        pub fn binding() -> Option<PolicyBinding> {
+            Some(PolicyBinding::controller::<T>())
+        }
+    }
+
+    pub trait Fallback {
+        const IS_AUTH: bool = false;
+
+        fn binding() -> Option<PolicyBinding> {
+            None
+        }
+    }
+
+    impl<T> Fallback for Probe<T> {}
 }
 
 pub struct AuthorizationRequest<'a> {
@@ -421,6 +767,7 @@ pub struct PolicyBinding {
     name: &'static str,
     id: TypeId,
     authenticates: bool,
+    requires_identity: bool,
     resolve: ResolvePolicy,
 }
 
@@ -444,7 +791,32 @@ impl PolicyBinding {
             name: std::any::type_name::<P>(),
             id: TypeId::of::<P>(),
             authenticates: P::AUTHENTICATES,
+            requires_identity: P::REQUIRES_IDENTITY,
             resolve: resolve_policy::<P>,
+        }
+    }
+
+    pub fn middleware<A: AuthMiddleware>() -> Self {
+        Self {
+            name: std::any::type_name::<A>(),
+            id: TypeId::of::<A>(),
+            authenticates: true,
+            requires_identity: false,
+            resolve: resolve_middleware_auth::<A>,
+        }
+    }
+
+    pub fn requires_identity(&self) -> bool {
+        self.requires_identity
+    }
+
+    pub fn controller<C: AuthController>() -> Self {
+        Self {
+            name: std::any::type_name::<C>(),
+            id: TypeId::of::<C>(),
+            authenticates: true,
+            requires_identity: false,
+            resolve: resolve_controller_auth::<C>,
         }
     }
 
@@ -534,12 +906,23 @@ pub(crate) async fn guard_request(
 
 #[doc(hidden)]
 pub mod __private {
-    pub const fn check_policies(policies: &[(bool, bool)]) {
-        let mut authenticated = false;
+    const fn authenticates_after(policies: &[(bool, bool)], index: usize) -> bool {
+        let mut next = index + 1;
+        while next < policies.len() {
+            if policies[next].0 {
+                return true;
+            }
+            next += 1;
+        }
+        false
+    }
+
+    pub const fn check_policies(controller_authenticates: bool, policies: &[(bool, bool)]) {
+        let mut authenticated = controller_authenticates;
         let mut index = 0;
         while index < policies.len() {
             let (authenticates, requires_identity) = policies[index];
-            if requires_identity && !authenticated {
+            if requires_identity && !authenticated && authenticates_after(policies, index) {
                 panic!(
                     "`#[authorize]` order: a policy that needs an identity comes before any authentication policy; list the `#[auth_policy]` first"
                 );
@@ -547,7 +930,7 @@ pub mod __private {
             if authenticates {
                 if authenticated {
                     panic!(
-                        "`#[authorize]`: a controller may declare only one authentication policy"
+                        "`#[authorize]`: a controller may declare only one authentication policy (implementing `AuthController` counts as one)"
                     );
                 }
                 authenticated = true;
@@ -561,11 +944,12 @@ pub mod __private {
         policies: &[(bool, bool)],
         requires_authentication: bool,
     ) {
+        let _ = requires_authentication;
         let mut authenticated = controller_authenticates;
         let mut index = 0;
         while index < policies.len() {
             let (authenticates, requires_identity) = policies[index];
-            if requires_identity && !authenticated {
+            if requires_identity && !authenticated && authenticates_after(policies, index) {
                 panic!(
                     "`#[authorize]` on a route: a policy that needs an identity runs before any authentication policy; authenticate on the controller or list the `#[auth_policy]` first"
                 );
@@ -579,11 +963,6 @@ pub mod __private {
                 authenticated = true;
             }
             index += 1;
-        }
-        if requires_authentication && !authenticated {
-            panic!(
-                "`#[privileges]` needs an authenticated caller: add `#[authorize(YourAuthPolicy)]` with an `#[auth_policy]` to this route or its controller"
-            );
         }
     }
 }

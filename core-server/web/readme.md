@@ -283,7 +283,218 @@ curl http://localhost:8080/api/files/stream/report.csv
 
 The upload body is streamed to a temporary file, never held in memory; limits come from `#[upload(...)]` and `server.upload_settings(...)`. Downloads support `HEAD` and byte ranges.
 
-To protect the API, add `#[authorize(YourAuthPolicy)]` to the controller or to one handler, and `#[privileges]` to handlers that need privileges; see `crates/example-app` for a full application with authentication, uploads and downloads.
+## Authentication
+
+There are two ways to require authentication; both run before the request body is read and before the handler. When `authenticate` returns an error the caller gets `401` and the handler never runs.
+
+| Option | Scope | How |
+|---|---|---|
+| Middleware | every handler of the server | `server.use_auth::<ApiAuth>()` with `ApiAuth: AuthMiddleware` |
+| Controller | every handler of one controller | `impl AuthController for MyController` |
+
+Mark what does not need a login with `#[public]`: on a route method it skips authentication for that handler, on a `#[controller]` struct it skips the middleware for every handler of that controller. A controller that implements `AuthController` overrides the middleware for its handlers.
+
+```rust
+use unvs::web::AuthError;
+use unvs::web::prelude::*;
+use unvs::web::security::bearer_token;
+
+pub struct UserClaim {
+    pub username: String,
+    pub role: String,
+}
+
+impl IntoIdentity for UserClaim {
+    fn identity(&self) -> AuthenticatedIdentity {
+        AuthenticatedIdentity::new(&self.username, "Bearer").with_claim("role", self.role.clone())
+    }
+}
+
+#[injectable]
+pub struct ApiAuth;
+
+impl AuthMiddleware for ApiAuth {
+    type Claims = UserClaim;
+
+    async fn authenticate(&self, context: &RequestContext) -> Result<UserClaim, AppError> {
+        let token = bearer_token(context)?;
+        if token != "demo-token" {
+            return Err(AuthError::InvalidToken("unknown token").into());
+        }
+        Ok(UserClaim {
+            username: "demo-user".to_owned(),
+            role: "admin".to_owned(),
+        })
+    }
+}
+
+#[dto(input)]
+pub struct HelloInput {
+    pub name: String,
+}
+
+#[dto(output)]
+pub struct HelloOutput {
+    pub message: String,
+}
+
+#[controller("/api")]
+pub struct HelloController;
+
+#[routes]
+impl HelloController {
+    #[route(path = "/hello", methods = [GET])]
+    pub async fn hello(&self, input: HelloInput, user: Claims<UserClaim>) -> HelloOutput {
+        HelloOutput {
+            message: format!("Hello {}, from {} ({})", input.name, user.username, user.role),
+        }
+    }
+
+    #[route(path = "/ping", methods = [GET])]
+    #[public]
+    pub async fn ping(&self) -> &'static str {
+        "pong"
+    }
+}
+
+#[controller("/admin")]
+pub struct AdminController;
+
+impl AuthController for AdminController {
+    type Claims = AuthenticatedIdentity;
+
+    async fn authenticate(&self, context: &RequestContext) -> Result<AuthenticatedIdentity, AppError> {
+        let token = bearer_token(context)?;
+        if token != "admin-token" {
+            return Err(AuthError::InvalidToken("not an admin token").into());
+        }
+        Ok(AuthenticatedIdentity::new("root", "Bearer"))
+    }
+}
+
+#[routes]
+impl AdminController {
+    #[route(path = "/whoami", methods = [GET])]
+    pub async fn whoami(&self, user: Claims<AuthenticatedIdentity>) -> String {
+        user.subject().to_owned()
+    }
+}
+
+#[controller("/health")]
+#[public]
+pub struct HealthController;
+
+#[routes]
+impl HealthController {
+    #[route(path = "/", methods = [GET])]
+    pub async fn health(&self) -> &'static str {
+        "ok"
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut server = Server::new("0.0.0.0", 8080);
+    server.use_auth::<ApiAuth>();
+    server.add_controller::<HelloController>();
+    server.add_controller::<AdminController>();
+    server.add_controller::<HealthController>();
+    server.run_async().await?;
+    Ok(())
+}
+```
+
+```text
+curl "http://localhost:8080/api/hello?name=Ann"
+401 {"type":"/problems/authentication-required","title":"Authentication required","status":401,"detail":"Bearer credentials are required to access this resource."}
+
+curl -H "Authorization: Bearer wrong" "http://localhost:8080/api/hello?name=Ann"
+401 {"type":"/problems/authentication-required","title":"Authentication required","status":401,"detail":"The access token was rejected: unknown token."}
+
+curl -H "Authorization: Bearer demo-token" "http://localhost:8080/api/hello?name=Ann"
+200 {"message":"Hello Ann, from demo-user (admin)"}
+
+curl http://localhost:8080/api/ping
+200 "pong"
+
+curl http://localhost:8080/health
+200 "ok"
+
+curl -H "Authorization: Bearer demo-token" http://localhost:8080/admin/whoami
+401 (AdminController authenticates itself and only accepts admin-token)
+
+curl -H "Authorization: Bearer admin-token" http://localhost:8080/admin/whoami
+200 "root"
+```
+
+| Piece | Purpose |
+|---|---|
+| `AuthMiddleware` | Server-wide authentication, registered with `server.use_auth::<T>()`; `T` is created through DI, so it can have `Arc<...>` dependencies |
+| `AuthController` | Authentication for one controller; dependencies are the controller's fields |
+| `#[public]` on a route | That handler needs no login: no middleware, no controller authentication or policies |
+| `#[public]` on a controller | Its handlers skip the middleware; a route can still add its own `#[authorize(...)]` |
+| `type Claims` | What `authenticate` returns; any `Send + Sync + 'static` type that implements `IntoIdentity` |
+| `IntoIdentity` | Turns the claims into the framework identity used by privileges and `context.authenticated()` |
+| `Claims<T>` handler parameter | The claims returned by `authenticate` for this request; read fields directly (`user.username`) |
+| `type Claims = AuthenticatedIdentity` | Use when no custom claims are needed; `IntoIdentity` is already implemented for it |
+
+`authenticate` receives the request context, so it can read headers (`bearer_token(context)`, `context.headers()`), cookies (`context.cookie("sid")`) or the client address.
+
+Rules:
+
+- A handler has one authentication: a controller's `AuthController` or `#[authorize(SomeAuthPolicy)]` replaces the middleware for that controller. Implementing `AuthController` and declaring an `#[auth_policy]` on the same controller is a compile error.
+- `#[public]` on a route cannot be combined with `#[privileges(...)]` or `#[authorize(...)]`; a `#[public]` controller cannot implement `AuthController` or declare `#[authorize(...)]`. These are compile errors.
+- `#[privileges(...)]` and identity-based policies run after authentication. A route that needs them but has nothing that authenticates it (no middleware, no controller authentication, or `#[public]`) fails at `server.build()` with a message naming the route. Privileges also need an `AuthorizationProvider` bound on the server.
+- Swagger shows a lock on every authenticated route and none on `#[public]` ones; use **Authorize** in Swagger UI to send the bearer token.
+
+Reusable policies can still be written once as an `#[auth_policy]` and attached with `#[authorize(YourAuthPolicy)]`; see `crates/example-app` for a full application with policies, privileges, uploads and downloads.
+
+## Startup, environment and Swagger
+
+When the server is listening it prints its address. In the Development environment it also prints the Swagger and problem-docs links:
+
+```text
+Now listening on: http://localhost:8080
+Hosting environment: Development
+Swagger UI: http://localhost:8080/swagger
+Problem docs: http://localhost:8080/problems
+Press Ctrl+C to shut down.
+```
+
+The environment is the first of: `server.environment("Production")`, the `server.environment` setting in the configuration, the `APP_ENV` environment variable; otherwise `Development` in debug builds and `Production` in release builds. `Application::environment()` and `is_development()` report it.
+
+Swagger is generated from the controllers and DTOs you already declare; there are no Swagger annotations to write.
+
+| Item | Default | Change with |
+|---|---|---|
+| Swagger UI | `/swagger`, on in Development, off otherwise | `server.swagger(true)` / `server.swagger(false)` |
+| OpenAPI document | `/openapi.json` (OpenAPI 3.1, built once at startup) | `server.swagger_settings(SwaggerSettings { title, version, openapi_path, ui_path, .. })` |
+| Operation summary | the `///` doc comment on the route method | |
+| Tags | the controller name | |
+| Lock icon | every authenticated route; none on `#[public]` | |
+| Problem docs | `/problems`, always on | `server.problem_docs(false)` |
+
+Query DTOs are listed as query parameters, JSON DTOs as the request body, `input = form` DTOs as `application/x-www-form-urlencoded`, upload routes as `multipart/form-data`.
+
+### Signing in from Swagger
+
+Declare which sign-in methods the **Authorize** dialog offers with `server.swagger_login(...)`; every authenticated route accepts any of them. Without a call, Swagger offers a bearer-token field. The framework only describes the methods to Swagger and gives helpers to read the credentials; checking them is your `AuthMiddleware` / `AuthController`.
+
+| `SwaggerLogin::` | What Swagger shows | What your server receives | Read it with |
+|---|---|---|---|
+| `password("/auth/token")` | username + password form | `POST /auth/token` form `grant_type=password&username=..&password=..`, then `Authorization: Bearer <access_token>` | `TokenRequest` (route with `input = form`), then `bearer_token(context)` |
+| `client_credentials("/auth/token")` | client id + secret | `POST /auth/token` form `grant_type=client_credentials&client_id=..&client_secret=..`, then bearer | same |
+| `authorization_code(authorize_url, token_url)` | redirect to your identity provider (PKCE) | bearer token from the provider | `bearer_token(context)` |
+| `openid_connect(discovery_url)` | the provider's flows from its discovery document | bearer token | `bearer_token(context)` |
+| `bearer()` / `jwt()` | token field | `Authorization: Bearer <token>` | `bearer_token(context)` |
+| `basic()` | username + password | `Authorization: Basic base64(user:pass)` on every request | `basic_credentials(context)` → `username`, `password` |
+| `api_key(name, ApiKeyIn::Header \| Query \| Cookie)` | key field | the key in that header, query parameter or cookie | `api_key(context, name, location)` |
+
+OAuth2 methods take `.scope("read", "Read data")` and `.refresh_url(url)`; `server.swagger_client_id("swagger-ui")` sets the client id Swagger sends. The redirect page for the authorization-code flow is served at `/swagger/oauth2-redirect.html`; register `http://<host>/swagger/oauth2-redirect.html` as a redirect URI at your identity provider.
+
+For the token endpoint, take `unvs::web::security::TokenRequest` as the input of a `#[public]` route declared with `input = form` and return `TokenResponse::bearer(token).expires_in(3600)`; Swagger stores the returned `access_token` and sends it as a bearer token. `authorization_scheme(context)` returns `basic`, `bearer`, … (or `None`) so one `AuthMiddleware` can accept several methods. Passwords and secrets in `TokenRequest` are `Secret` values: `password.expose()` reads them and they never appear in `Debug` output. `web-example` accepts all of password, client credentials, bearer, basic and `X-API-Key`. The Swagger UI page loads its scripts from the jsDelivr CDN, so the browser needs internet access to show it; `/openapi.json` works offline.
+
+See `web-example` for a small runnable application that uses the authentication middleware, a controller with its own authentication, `#[public]` routes and Swagger.
 
 ## Error types
 

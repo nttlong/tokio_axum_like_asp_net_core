@@ -371,6 +371,7 @@ pub struct EndpointMetadata {
     pub path: &'static str,
     pub methods: &'static [&'static str],
     pub privileges: Option<PrivilegeRequirement>,
+    pub doc: crate::openapi::OperationDoc,
 }
 
 impl EndpointMetadata {

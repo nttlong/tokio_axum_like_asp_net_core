@@ -3,7 +3,7 @@ name = "unvs"
 description = "unvs: web framework (unvs::web) and dependency injection (unvs::di)"
 version.workspace = true
 edition.workspace = true
-exclude = ["prototype", "task", "crates/benchmarks/reports"]
+exclude = ["prototype", "task", "crates/benchmarks/reports", "orm"]
 
 [dependencies]
 unvs_web = { version = "0.1.0", path = "web" }
@@ -27,7 +27,19 @@ trybuild = "1.0.127"
 
 [workspace]
 resolver = "3"
-members = [".", "web", "di", "macros", "crates/example-app", "crates/benchmarks", "web-example"]
+members = [
+    ".",
+    "web",
+    "di",
+    "macros",
+    "crates/example-app",
+    "crates/benchmarks",
+    "web-example",
+    "orm/crates/dx-core",
+    "orm/crates/dx-compiler",
+    "orm/crates/dx-macros",
+    "orm/crates/dx",
+]
 exclude = ["prototype"]
 
 [workspace.package]

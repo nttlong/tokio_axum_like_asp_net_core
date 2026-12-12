@@ -4,11 +4,12 @@ use crate::context::{
     RequestContext, RequestContextAccessor, TrustedProxies,
 };
 use crate::error::AppError;
+use crate::openapi::{self, SwaggerSettings};
 use crate::privilege::EndpointMetadata;
 use crate::problem::{self, PROBLEM_DOCS_PATH, PROBLEM_JSON, ProblemDetails, types};
 use crate::routing::{Controller, MethodLayerFn, RouteHandler, RouteInfo, Routes, join_path};
 use crate::security::{
-    AuthorizationProvider, EndpointSecurity, ErasedInitializer, ErasedPolicy, PolicyBinding,
+    AuthMiddleware,    AuthorizationProvider, EndpointSecurity, ErasedInitializer, ErasedPolicy, PolicyBinding,
     guard_request,
 };
 use crate::upload::{UploadRuntime, UploadScanner, UploadSettings, UploadStats};
@@ -45,6 +46,7 @@ struct ControllerOutput {
     prefix: &'static str,
     handlers: Vec<RouteHandler>,
     policies: Vec<PolicyBinding>,
+    public: bool,
 }
 
 type ControllerRoutes = fn(&Graph) -> Result<ControllerOutput, DiError>;
@@ -68,7 +70,8 @@ fn controller_routes<C: Controller + Routes<T>, T>(
         name: std::any::type_name::<C>(),
         prefix: C::PREFIX,
         handlers: <C as Routes<T>>::routes(controller),
-        policies: C::policies(),
+        policies: C::auth_binding().into_iter().chain(C::policies()).collect(),
+        public: C::PUBLIC,
     })
 }
 
@@ -154,9 +157,11 @@ pub struct Server<Ctx = ()> {
     shutdown: std::sync::Mutex<Option<ShutdownSignal>>,
     shutdown_timeout: Duration,
     initializer: Option<(&'static str, InitializerFn)>,
+    auth: Option<PolicyBinding>,
     upload_settings: UploadSettings,
     upload_scanner: Option<(&'static str, ScannerFn)>,
     environment: Option<String>,
+    swagger: SwaggerSettings,
     _data: PhantomData<fn() -> Ctx>,
 }
 
@@ -182,6 +187,7 @@ pub struct Application {
     config: Arc<Config>,
     environment: String,
     problem_docs: bool,
+    swagger: Option<String>,
 }
 
 impl fmt::Debug for Application {
@@ -229,6 +235,10 @@ impl Application {
 
     pub fn is_development(&self) -> bool {
         self.environment.eq_ignore_ascii_case(DEVELOPMENT)
+    }
+
+    pub fn swagger_path(&self) -> Option<&str> {
+        self.swagger.as_deref()
     }
 
     pub fn into_router(self) -> Router {
@@ -316,9 +326,11 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
             shutdown: std::sync::Mutex::new(None),
             shutdown_timeout: Duration::from_secs(30),
             initializer: None,
+            auth: None,
             upload_settings: UploadSettings::default(),
             upload_scanner: None,
             environment: None,
+            swagger: SwaggerSettings::default(),
             _data: PhantomData,
         }
     }
@@ -336,6 +348,17 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
             self.di.provide::<S>();
         }
         self.upload_scanner = Some((std::any::type_name::<S>(), resolve_scanner::<S>));
+        self
+    }
+
+    pub fn use_auth<A>(&mut self) -> &mut Self
+    where
+        A: AuthMiddleware + Injectable,
+    {
+        if !self.di.contains::<A>() {
+            self.di.provide::<A>();
+        }
+        self.auth = Some(PolicyBinding::middleware::<A>());
         self
     }
 
@@ -544,6 +567,26 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
         self
     }
 
+    pub fn swagger(&mut self, enabled: bool) -> &mut Self {
+        self.swagger.enabled = Some(enabled);
+        self
+    }
+
+    pub fn swagger_login(&mut self, login: openapi::SwaggerLogin) -> &mut Self {
+        self.swagger.logins.push(login);
+        self
+    }
+
+    pub fn swagger_client_id(&mut self, client_id: impl Into<String>) -> &mut Self {
+        self.swagger.client_id = Some(client_id.into());
+        self
+    }
+
+    pub fn swagger_settings(&mut self, settings: SwaggerSettings) -> &mut Self {
+        self.swagger = settings;
+        self
+    }
+
     pub fn address(&self) -> (&str, u16) {
         (&self.host, self.port)
     }
@@ -578,8 +621,13 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
         if !di.contains::<Config>() {
             di.instance(Arc::clone(&config));
         }
+        let environment = self.resolve_environment(&config);
+        let swagger = self
+            .swagger
+            .enabled
+            .unwrap_or_else(|| environment.eq_ignore_ascii_case(DEVELOPMENT));
         let graph = di.build().await.map_err(BuildError::Dependency)?;
-        let (router, routes, uploads) = match self.assemble(&graph) {
+        let (router, routes, uploads) = match self.assemble(&graph, swagger) {
             Ok(assembled) => assembled,
             Err(error) => {
                 let failures = graph.shutdown().await;
@@ -589,7 +637,6 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
                 return Err(error);
             }
         };
-        let environment = self.resolve_environment(&config);
         Ok(Application {
             router,
             routes,
@@ -598,6 +645,7 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
             config,
             environment,
             problem_docs: self.problem_docs,
+            swagger: swagger.then(|| self.swagger.ui_path.clone()),
         })
     }
 
@@ -625,6 +673,7 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
     fn assemble(
         &self,
         graph: &Graph,
+        swagger: bool,
     ) -> Result<(Router, Vec<RouteInfo>, Option<Arc<UploadRuntime>>), BuildError> {
         let limit = self.body_limit.unwrap_or(context::DEFAULT_BODY_LIMIT);
         let mut uploads: Option<Arc<UploadRuntime>> = None;
@@ -646,6 +695,7 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
                     prefix,
                     handlers,
                     policies: bindings,
+                    public: controller_public,
                 } = (controller.routes)(graph).map_err(BuildError::Dependency)?;
                 validate_prefix(prefix)?;
                 let group_prefix = join_path(&group.prefix, prefix);
@@ -656,9 +706,32 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
                 };
                 for mut handler in handlers {
                     let route_bindings = std::mem::take(&mut handler.policies);
-                    let combined: Vec<PolicyBinding> =
-                        bindings.iter().chain(&route_bindings).cloned().collect();
-                    let policies = if route_bindings.is_empty() {
+                    let mut combined: Vec<PolicyBinding> = if handler.public {
+                        route_bindings.clone()
+                    } else {
+                        bindings.iter().chain(&route_bindings).cloned().collect()
+                    };
+                    let mut inherited = !handler.public && route_bindings.is_empty();
+                    if let Some(global) = &self.auth
+                        && !handler.public
+                        && !controller_public
+                        && !combined.iter().any(PolicyBinding::authenticates)
+                    {
+                        combined.insert(0, global.clone());
+                        inherited = false;
+                    }
+                    let mut authenticated = false;
+                    for binding in &combined {
+                        if binding.requires_identity() && !authenticated {
+                            return Err(security_error(format!(
+                                "`{}`: policy `{}` needs an authenticated caller, but no authentication runs before it; implement `AuthController`, add an `#[auth_policy]`, or call `server.use_auth::<YourAuth>()`",
+                                handler.name(),
+                                short_name(binding.name())
+                            )));
+                        }
+                        authenticated |= binding.authenticates();
+                    }
+                    let policies = if inherited {
                         Arc::clone(&controller_policies)
                     } else {
                         resolve_policies(graph, controller_name, &combined)?
@@ -691,7 +764,7 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
                     let requirement = handler.privileges();
                     if requirement.is_some() && !authenticates {
                         return Err(security_error(format!(
-                            "`{}` requires privileges but neither the route nor its controller declares an authentication policy",
+                            "`{}` requires privileges but nothing authenticates it; implement `AuthController` for the controller, add an `#[auth_policy]`, or call `server.use_auth::<YourAuth>()` (and remove `#[public]`)",
                             handler.name()
                         )));
                     }
@@ -788,7 +861,24 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
         } else {
             &[]
         };
-        for path in reserved.iter().chain(order.iter()) {
+        let swagger_paths = if swagger {
+            for path in [&self.swagger.openapi_path, &self.swagger.ui_path] {
+                if !path.starts_with('/') {
+                    return Err(BuildError::InvalidPath {
+                        path: path.clone(),
+                        reason: "swagger paths must start with `/`".to_owned(),
+                    });
+                }
+            }
+            vec![
+                self.swagger.openapi_path.clone(),
+                self.swagger.ui_path.clone(),
+                self.swagger.redirect_path(),
+            ]
+        } else {
+            Vec::new()
+        };
+        for path in reserved.iter().chain(swagger_paths.iter()).chain(order.iter()) {
             matcher
                 .insert(path.as_str(), ())
                 .map_err(|e| BuildError::RouteConflict {
@@ -811,6 +901,34 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
             router = router
                 .route(&docs_paths[0], get(problem::docs_index))
                 .route(&docs_paths[1], get(problem::docs_page));
+        }
+        if swagger {
+            let document = Arc::new(openapi::generate(&self.swagger, &routes).to_string());
+            let page = Arc::new(openapi::swagger_html(&self.swagger));
+            router = router
+                .route(
+                    &self.swagger.openapi_path,
+                    get(move || {
+                        let document = Arc::clone(&document);
+                        async move {
+                            (
+                                [(header::CONTENT_TYPE, "application/json")],
+                                document.as_str().to_owned(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    &self.swagger.ui_path,
+                    get(move || {
+                        let page = Arc::clone(&page);
+                        async move { axum::response::Html(page.as_str().to_owned()) }
+                    }),
+                )
+                .route(
+                    &self.swagger.redirect_path(),
+                    get(|| async { axum::response::Html(openapi::oauth2_redirect_html()) }),
+                );
         }
         router = router.fallback(route_not_found);
         for layer in &self.layers {
@@ -887,9 +1005,7 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
         if let Ok(addr) = listener.local_addr() {
             let url = browse_url(addr);
             tracing::info!(%addr, %url, environment = application.environment(), "listening");
-            if application.is_development() {
-                print_dev_banner(&application, &url);
-            }
+            print_banner(&application, &url);
         }
         let served = axum::serve(
             listener,
@@ -919,11 +1035,18 @@ fn browse_url(addr: SocketAddr) -> String {
     }
 }
 
-fn print_dev_banner(application: &Application, url: &str) {
+fn print_banner(application: &Application, url: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "Hosting environment: {}", application.environment());
     let _ = writeln!(out, "Now listening on: {url}");
+    if !application.is_development() {
+        let _ = out.flush();
+        return;
+    }
+    let _ = writeln!(out, "Hosting environment: {}", application.environment());
+    if let Some(path) = application.swagger_path() {
+        let _ = writeln!(out, "Swagger UI: {url}{path}");
+    }
     if application.problem_docs {
         let _ = writeln!(out, "Problem docs: {url}{PROBLEM_DOCS_PATH}");
     }

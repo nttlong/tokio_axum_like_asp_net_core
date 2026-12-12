@@ -1,0 +1,9 @@
+[package]
+name = "dx-compiler"
+version = "0.1.0-alpha.1"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100"
+
+[dependencies]
+dx-core = { version = "0.1.0-alpha.1", path = "../dx-core" }

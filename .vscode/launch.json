@@ -18,6 +18,7 @@
                 }
             },
             "args": [],
+            "terminal": "console",
             "cwd": "${workspaceFolder}/erp"
         },
         {
@@ -37,6 +38,7 @@
                 }
             },
             "args": [],
+            "terminal": "console",
             "cwd": "${workspaceFolder}/core-server/web-example"
         },
         {
@@ -56,6 +58,7 @@
                 }
             },
             "args": [],
+            "terminal": "console",
             "cwd": "${workspaceFolder}/core-server/prototype"
         }
     ]

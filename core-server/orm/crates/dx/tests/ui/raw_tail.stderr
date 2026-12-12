@@ -1,0 +1,5 @@
+error: unsupported or trailing SQL at token 9
+ --> tests/ui/raw_tail.rs:4:24
+  |
+4 | dx_query!(QUERY,[User],"SELECT u.id FROM users AS u; DROP TABLE users");
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

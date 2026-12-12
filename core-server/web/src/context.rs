@@ -378,6 +378,7 @@ pub struct RequestContextInner {
     stream: Mutex<Option<Body>>,
     user: RwLock<Option<Arc<Identity>>>,
     authenticated: OnceLock<AuthenticatedIdentity>,
+    claims: OnceLock<Arc<dyn Any + Send + Sync>>,
     endpoint: OnceLock<&'static EndpointMetadata>,
     granted: OnceLock<GrantedPrivileges>,
     data: OnceLock<DataSlot>,
@@ -429,6 +430,7 @@ impl RequestContextInner {
             stream: Mutex::new(None),
             user: RwLock::new(None),
             authenticated: OnceLock::new(),
+            claims: OnceLock::new(),
             endpoint: OnceLock::new(),
             granted: OnceLock::new(),
             data: OnceLock::new(),
@@ -645,6 +647,17 @@ impl RequestContextInner {
         self.authenticated
             .get()
             .ok_or(ContextError::Unauthenticated)
+    }
+
+    pub fn claims<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.claims
+            .get()
+            .cloned()
+            .and_then(|c| c.downcast::<T>().ok())
+    }
+
+    pub(crate) fn set_claims<T: Send + Sync + 'static>(&self, claims: T) -> bool {
+        self.claims.set(Arc::new(claims)).is_ok()
     }
 
     pub(crate) fn install_identity(&self, identity: AuthenticatedIdentity) -> bool {

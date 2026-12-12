@@ -1,4 +1,4 @@
-error[E0080]: evaluation panicked: `#[authorize]`: a controller may declare only one authentication policy
+error[E0080]: evaluation panicked: `#[authorize]`: a controller may declare only one authentication policy (implementing `AuthController` counts as one)
   --> tests/ui/authorize_two_authenticators.rs:25:1
    |
 25 | #[controller("/users")]
@@ -12,7 +12,7 @@ note: inside `unvs::unvs_web::security::__private::check_policies`
    |
   ::: web/src/security/mod.rs
    |
-   | /                     panic!(
-   | |                         "`#[authorize]`: a controller may declare only one authentication policy"
-   | |                     );
-   | |_____________________- in this macro invocation
+   | / ...   panic!(
+   | | ...       "`#[authorize]`: a controller may declare only one authentication policy (implementing `AuthController` counts as one)"
+   | | ...   );
+   | |_______- in this macro invocation
