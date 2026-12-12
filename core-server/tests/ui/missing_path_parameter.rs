@@ -1,8 +1,14 @@
-use framework_core::prelude::*;
+use unvs::web::prelude::*;
 
-#[route(path = "/users/{id}/posts/{post_id}", methods = [GET])]
-async fn post(id: i64) -> i64 {
-    id
+#[controller("/api")]
+pub struct Items;
+
+#[routes]
+impl Items {
+    #[route(path = "/users/{id}/posts/{post_id}", methods = [GET])]
+    async fn post(&self, id: i64) -> i64 {
+        id
+    }
 }
 
 fn main() {}

@@ -1,0 +1,30 @@
+error: all handlers of a controller must use the same request context data type; this one uses `OtherData` but another uses `TenantData`
+  --> tests/ui/context_type_mismatch.rs:31:43
+   |
+31 |     async fn y(&self, ctx: RequestContext<OtherData>) -> String {
+   |                                           ^^^^^^^^^
+
+error[E0277]: `TenantController` cannot be registered on a server whose request context data is `OtherData`
+  --> tests/ui/context_type_mismatch.rs:39:29
+   |
+39 |     server.add_controller::<TenantController>();
+   |            --------------   ^^^^^^^^^^^^^^^^ handlers of this controller use a different `RequestContext<...>` data type, or the impl has no `#[routes]`
+   |            |
+   |            required by a bound introduced by this call
+   |
+   = note: every `RequestContext<X>` parameter of a controller must use the server's data type: `Server::<X>::new(...)`; handlers that take `RequestContext` (no type argument) or no context work with any server
+help: the trait `Routes<OtherData>` is not implemented for `TenantController`
+      but trait `Routes<TenantData>` is implemented for it
+  --> tests/ui/context_type_mismatch.rs:12:1
+   |
+12 | #[routes]
+   | ^^^^^^^^^
+   = help: for that trait implementation, expected `TenantData`, found `OtherData`
+note: required by a bound in `unvs::unvs_web::Server::<Ctx>::add_controller`
+  --> web/src/server.rs
+   |
+   | impl<Ctx: Send + Sync + 'static> Server<Ctx> {
+...
+   |     pub fn add_controller<C: Controller + Routes<Ctx>>(&mut self) -> &mut Self {
+   |                                           ^^^^^^^^^^^ required by this bound in `Server::<Ctx>::add_controller`
+   = note: this error originates in the attribute macro `routes` (in Nightly builds, run with -Z macro-backtrace for more info)

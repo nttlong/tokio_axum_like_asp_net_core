@@ -1,12 +1,14 @@
-//! AC15: real-server smoke test over loopback TCP (port 0), including graceful shutdown with an
-//! in-flight request. Separate from the in-memory tests, which never open sockets.
+mod common;
 
-use framework_core::prelude::*;
+use common::{TempDir, test_server};
 use std::net::SocketAddr;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use unvs::web::ServerError;
+use unvs::web::prelude::*;
 
 struct RawResponse {
     status: u16,
@@ -14,7 +16,6 @@ struct RawResponse {
     body: String,
 }
 
-/// Minimal HTTP/1.1 client: one request per connection (`Connection: close`).
 async fn http(addr: SocketAddr, method: &str, path: &str, json_body: Option<&str>) -> RawResponse {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let body = json_body.unwrap_or("");
@@ -41,10 +42,16 @@ async fn http(addr: SocketAddr, method: &str, path: &str, json_body: Option<&str
     }
 }
 
-#[route(path = "/slow", methods = [GET])]
-async fn slow() -> &'static str {
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    "done"
+#[controller("/test")]
+struct SlowController;
+
+#[routes]
+impl SlowController {
+    #[route(path = "/slow", methods = [GET])]
+    async fn slow(&self) -> String {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        "done".to_owned()
+    }
 }
 
 #[tokio::test]
@@ -53,28 +60,32 @@ async fn serves_get_and_post_over_tcp_and_shuts_down_gracefully() {
     let addr = listener.local_addr().unwrap();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
 
-    let mut server = example_app::build_server("127.0.0.1", 0, example_app::production_injector());
-    let mut test_routes = Route::new("/test");
-    test_routes.add_handler(slow_route());
-    server.add_route(test_routes).shutdown_signal(async {
-        let _ = stop_rx.await;
+    let dir = TempDir::new("tcp");
+    let stopped = Arc::new(Mutex::new(Vec::<&str>::new()));
+    let mut server = test_server(&dir);
+    let log = Arc::clone(&stopped);
+    server.on_stop::<example_app::services::UserStore, std::convert::Infallible, _>(move |_| {
+        let log = Arc::clone(&log);
+        async move {
+            log.lock().unwrap().push("user-store");
+            Ok(())
+        }
     });
+    server
+        .add_controller::<SlowController>()
+        .shutdown_signal(async {
+            let _ = stop_rx.await;
+        });
     let running = tokio::spawn(server.serve(listener));
 
-    let get = http(addr, "GET", "/api/users/search?name=Long", None).await;
+    let get = http(addr, "GET", "/api/users/hello?name=John", None).await;
     assert_eq!(get.status, 200);
     assert!(get.headers.contains("content-type: application/json"));
-    assert_eq!(get.body, r#"{"id":100,"name":"Long"}"#);
+    assert_eq!(get.body, r#"{"message":"Hello John"}"#);
 
-    let post = http(
-        addr,
-        "POST",
-        "/api/users/search",
-        Some(r#"{"name":"Long"}"#),
-    )
-    .await;
+    let post = http(addr, "POST", "/api/users/hello", Some(r#"{"name":"John"}"#)).await;
     assert_eq!(post.status, 200);
-    assert_eq!(post.body, r#"{"id":100,"name":"Long"}"#);
+    assert_eq!(post.body, r#"{"message":"Hello John"}"#);
 
     let missing = http(addr, "GET", "/nope", None).await;
     assert_eq!(missing.status, 404);
@@ -83,8 +94,6 @@ async fn serves_get_and_post_over_tcp_and_shuts_down_gracefully() {
             .headers
             .contains("content-type: application/problem+json")
     );
-
-    // Graceful shutdown: an in-flight request completes after the signal.
     let in_flight = tokio::spawn(http(addr, "GET", "/test/slow", None));
     tokio::time::sleep(Duration::from_millis(100)).await;
     let signalled = Instant::now();
@@ -102,7 +111,42 @@ async fn serves_get_and_post_over_tcp_and_shuts_down_gracefully() {
         .unwrap();
     assert!(result.is_ok(), "{result:?}");
     assert!(signalled.elapsed() < Duration::from_secs(5));
-
-    // After shutdown nothing listens any more.
     assert!(TcpStream::connect(addr).await.is_err());
+    assert_eq!(*stopped.lock().unwrap(), vec!["user-store"]);
+}
+
+#[tokio::test]
+async fn sync_run_inside_a_runtime_returns_a_clear_error() {
+    let dir = TempDir::new("nested");
+    let server = test_server(&dir);
+    let Err(error) = server.run() else {
+        panic!("nested runtime is rejected");
+    };
+    assert!(matches!(error, ServerError::NestedRuntime), "{error}");
+    assert!(error.to_string().contains("run_async"), "{error}");
+}
+
+#[test]
+fn sync_run_owns_its_runtime() {
+    let dir = TempDir::new("sync");
+    let mut server = test_server(&dir);
+    server.shutdown_signal(async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    let handle = std::thread::spawn(move || server.run());
+    let result = handle.join().expect("run does not panic");
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn run_async_uses_the_callers_runtime() {
+    let dir = TempDir::new("async");
+    let mut server = test_server(&dir);
+    server.shutdown_signal(async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+    let result = tokio::time::timeout(Duration::from_secs(10), server.run_async())
+        .await
+        .expect("server stops");
+    assert!(result.is_ok(), "{result:?}");
 }

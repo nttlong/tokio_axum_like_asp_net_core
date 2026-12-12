@@ -1,0 +1,148 @@
+RUST BACKEND FRAMEWORK — REVISED SOFTWARE REQUIREMENTS SPECIFICATION Axum + Tokio + Startup Dependency Graph + Struct-based Controllers
+
+1.  OBJECTIVE AND SUPERSESSION Build a reusable Rust backend framework inspired by Uber Dig/Fx constructor injection, not ASP.NET Core request-scoped DI. This specification supersedes the previous framework, static-controller and request-context requirements wherever they conflict. Struct-based controllers and mandatory RFC 9457 compliance are retained.
+
+2.  TECHNOLOGY AND ARCHITECTURE
+
+-   Rust edition 2024, Axum, Tokio, Serde, Tower; procedural macros using syn, quote and proc-macro2.
+-   Separate DI core, HTTP framework and procedural macro crates. DI MUST operate without Axum or HTTP.
+-   Use Axum routing and Tokio scheduling; no separate HTTP engine or OS thread per request.
+-   No unsafe code, Box::leak or artificial lifetime extension in framework-owned code. Do not block async workers; use appropriate blocking executors.
+-   Shared services and controllers MUST be Send + Sync; HTTP handler futures MUST satisfy Axum requirements.
+-   Support application-owned runtime through run() and externally managed runtime through run_async().await. Synchronous run MUST reject an incompatible active runtime without panicking.
+
+3.  STARTUP DEPENDENCY INJECTION
+
+-   Register typed constructors (providers), existing instances and explicit trait bindings. Resolve the dependency graph before accepting requests.
+-   Each required provider MUST execute once per successful application build. Dependencies are constructed in topological order. Unused providers need not execute; document validation of unused registrations.
+-   One shared instance per registered service identity per application. No global process-wide singleton requirement. Separate applications MUST have independent graphs unless an instance is explicitly shared.
+-   Support recursive constructor injection, concrete types, Arc, fallible constructors and explicit async initialization/lifecycle hooks.
+-   Detect missing dependencies, duplicate registrations, cycles and constructor failures before listening; return actionable errors including dependency chains. Never silently overwrite registrations.
+-   Use compile-time generated metadata or typed provider adapters; no runtime reflection. Rust cannot inspect arbitrary constructor signatures via reflection. The target provide API MUST be implemented for documented supported signatures, with explicit adapters or macros for unsupported signatures.
+-   No mandatory Scoped, Transient, Inject, request DI scope, service locator or per-request DI resolution. Controllers hold direct dependencies. Short-lived objects use explicit factories and ordinary ownership/RAII.
+-   Support test replacement of providers before build. The graph is immutable after successful build. No container lookup or global DI lock on the normal request path.
+-   Support ordered startup and reverse-order shutdown hooks, including asynchronous hooks, rollback of successfully initialized resources on startup failure, and graceful shutdown. Document hook failures and timeouts. Escaped Arc owners can extend object lifetime.
+
+4.  STRUCT-BASED CONTROLLERS (MANDATORY) The following is the required target API, not an existing implementation:
+
+    #[derive(serde::Deserialize)]
+    pub struct HelloInput { pub name: String }
+
+    #[derive(serde::Serialize)]
+    pub struct HelloOutput { pub message: String }
+
+    pub struct GreetService;
+    impl GreetService {
+        pub fn new() -> Self { Self }
+        pub fn greet(&self, name: &str) -> String {
+            format!("Hello {name}")
+        }
+    }
+
+    #[controller("/api/users")]
+    pub struct UserController {
+        greet: Arc<GreetService>,
+        context: Arc<RequestContextAccessor>,
+    }
+
+    #[routes]
+    impl UserController {
+        #[route(path = "/hello", methods = [GET, POST])]
+        pub async fn hello(&self, input: HelloInput) -> HelloOutput {
+            HelloOutput { message: self.greet.greet(&input.name) }
+        }
+
+        #[route(path = "/url", methods = [GET])]
+        pub async fn url(&self) -> Result<UrlOutput, AppError> {
+            let ctx = self.context.current()?;
+            Ok(UrlOutput { url: ctx.relative_url().to_owned() })
+        }
+    }
+
+    #[derive(serde::Serialize)]
+    pub struct UrlOutput { pub url: String }
+
+-   Declare dependencies once as struct fields. Generate constructor, provider metadata, HTTP adapters and route registration. Preserve original methods and signatures for direct calls. No per-handler injection list.
+-   Controller MUST be constructed once per application build and shared across requests; no per-request controller construction. Application-owned Arc is preferred over global static storage.
+-   No request-specific mutable state in shared controller/service fields. Use local variables or request context. Shared mutable application state must be synchronized appropriately.
+-   GET/DELETE default to query DTOs; POST/PUT/PATCH default to JSON DTOs. Support explicit path parameters, no-input handlers, route prefixes, multiple methods, DTO and Result<DTO, AppError> returns. Support explicit overrides of input binding and response status/media type.
+-   Generate separate HTTP adapters for GET and POST that call the same business method. Reject duplicate method/path combinations and invalid macro declarations.
+-   GET /api/users/hello?name=John and POST /api/users/hello with Content-Type: application/json and body {“name”:“John”} MUST both return 200 application/json with {“message”:“Hello John”}. No mandatory success envelope. Respect bodyless statuses and HEAD.
+
+5.  SERVER AND REGISTRATION Target API:
+
+    #[tokio::main]
+    async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        let mut server = Server::new("0.0.0.0", 8080);
+        server.provide(GreetService::new);
+        server.add_controller::<UserController>();
+        server.run_async().await?;
+        Ok(())
+    }
+
+Example recursive provider: UserService::new(repository: Arc) -> Self; register both constructors using provide. For trait bindings, support an explicit typed factory returning Arc or equivalent documented binding API. - RequestContextAccessor is registered automatically. Explicit controller registration is sufficient. Support route groups and application/group middleware. - build_router().await MUST build the production router without binding a socket. run_async MUST reuse the same build pipeline. Each built application owns its graph; document repeated build semantics.
+
+6.  REQUEST CONTEXT WITHOUT REQUEST DI
+
+-   Provide one application-owned RequestContextAccessor, injectable directly into any shared controller or service. current() returns a typed Result containing a handle to the current request context; no panic outside a request.
+-   Create an isolated context for each request. Use Tokio task-local scope around the request execution pipeline, not OS thread-local storage. No DI container or service graph creation per request.
+-   Provide request ID, method, original URI, original relative URL including query string, path, matched route, route/query parameters, headers, content type/length, cookies, client IP when available, authenticated identity/claims when available, start time, cancellation status and thread-safe custom attributes. Document availability by middleware phase and trusted proxy policy.
+-   Preserve original relative URL under nested routers and rewrites. Do not confuse route pattern with actual URL.
+-   Buffered bodies preserve original bytes, support repeated reads without breaking DTO deserialization, enforce configurable size limits and avoid unnecessary copying. Streaming endpoints MUST NOT automatically buffer entire bodies; document single-consumer semantics and explicit unavailable-body errors.
+-   Context metadata is immutable where practical. Never automatically log sensitive request data. No cross-request state leakage.
+-   tokio::spawn does not inherit task-local context. Provide explicit context propagation for request-bound child work; document cancellation, joining and streaming response polling behavior. Detached background tasks MUST NOT implicitly retain request context. Context access outside HTTP or test scope returns a typed error.
+-   Release framework ownership on completion, error and cancellation; document escaped Arc lifetime. Do not claim that cancellation always detects a disconnected client immediately.
+-   Provide a test context builder and an in-memory scope helper for direct tests. Non-HTTP jobs use the same application services without requiring a request context.
+
+7.  TESTABILITY
+
+-   Generated constructors MUST accept direct dependencies, including trait mocks, without a container or server.
+-   Direct test example:
+
+    #[tokio::test]
+    async fn hello_direct() {
+        let controller = UserController::new(
+            Arc::new(GreetService::new()),
+            Arc::new(RequestContextAccessor::new()),
+        );
+        let result = controller.hello(HelloInput { name: "John".into() }).await;
+        assert_eq!(result.message, "Hello John");
+    }
+
+-   Provide trait-based mock examples and context-dependent service tests using a test context scope.
+-   Integration tests MUST use the actual router with tower::ServiceExt::oneshot and no TCP listener, real database or network connection. Assert status, headers and JSON body for both GET and POST. A separate TCP smoke test verifies listener and graceful shutdown.
+
+8.  HTTP RESPONSE AND ERROR STANDARD (MANDATORY RFC 9457 COMPLIANCE)
+
+-   RFC 9457 (Problem Details for HTTP APIs) compliance is a mandatory release gate, not an optional feature. The framework MUST implement RFC 9457, which obsoletes RFC 7807, together with RFC 9110 HTTP Semantics.
+-   MUST implement a reusable ProblemDetails model and centralized error conversion. Problem type identifiers MUST be stable URI references; absolute URIs are preferred. For about:blank, the title SHOULD match the recommended HTTP status phrase (localized where appropriate). Consumers MUST NOT be required to parse detail to determine the problem type. Unknown extension members MUST be ignored by consumers. Extension members MUST NOT conflict with standard members.
+-   The framework MUST document each custom problem type, its meaning, recommended HTTP status and extensions. Problem type URIs under framework control SHOULD resolve to human-readable documentation.
+-   Error responses MUST NOT be wrapped in a custom JSON envelope. The Problem Details object MUST be the top-level JSON object.
+-   Every framework-generated HTTP error response (4xx/5xx) with a body shall use Content-Type: application/problem+json, including routing failures, extractor rejections, middleware rejections, request context failures and application errors. Respect HTTP rules that prohibit a response body, including HEAD.
+-   Centralize error conversion through AppError/IntoResponse and appropriate rejection adapters and fallbacks. Do not rely on Axum’s default plain-text rejection bodies.
+-   This framework’s stricter problem schema requires type, title and status; detail and instance are optional. RFC 9457 itself does not require all these members. Use stable URI references for type, or about:blank for generic HTTP errors. Title is a stable human-readable summary; status must equal the actual HTTP status. Detail describes the occurrence safely. Instance, when present, is a URI reference identifying the occurrence.
+-   Validation errors may include an errors extension mapping field names to arrays of messages. This is a framework convention, not a mandatory RFC field.
+-   Never expose stack traces, secrets, SQL statements or internal exception details. Preserve protocol-required headers (e.g. Allow for 405 and WWW-Authenticate for 401 where applicable).
+-   Support application-level and route-group middleware using Axum/Tower.
+
+Example: HTTP/1.1 400 Bad Request Content-Type: application/problem+json
+
+{ “type”: “https://example.com/problems/validation-error”, “title”: “Validation failed”, “status”: 400, “detail”: “One or more input fields are invalid.”, “instance”: “/problems/occurrences/12345”, “errors”: {“name”: [“Name is required.”]} }
+
+The example URI domain is a placeholder; production problem types shall use documented stable identifiers.
+
+Required status mapping: 400 — invalid query, malformed JSON or application validation failure 401 — authentication required (when authentication middleware is enabled) 403 — access denied (when authorization middleware is enabled) 404 — route or resource not found 405 — method not allowed (preserve Allow) 409 — application conflict 413 — request body exceeds configured limit 415 — missing/unsupported JSON media type for JSON endpoints 422 — syntactically valid JSON incompatible with the DTO 500 — unexpected internal error
+
+The 400/422 distinction and validation extension are explicit framework policies, not universal RFC requirements. Transport failures before HTTP request processing, disconnected clients and failures after response headers are sent cannot always be converted to Problem Details. Full authentication provider implementation is outside initial scope.
+
+References: https://www.rfc-editor.org/rfc/rfc9457.html https://www.rfc-editor.org/rfc/rfc9110.html
+
+9.  PERFORMANCE AND SAFETY
+
+-   Compare raw Axum, the new framework and (if implemented) a request-scoped controller baseline using identical business logic, context behavior, payloads and release settings.
+-   Measure throughput, p50/p95/p99 latency, CPU, RSS, allocations/request and error rate at concurrency 1, 100, 1000 and 2000 where hardware permits. Separate startup time, direct handler, in-memory router and TCP measurements. Record hardware, versions, warm-up, duration and at least three runs.
+-   Demonstrate no per-request DI lookup, controller construction or shared service construction using instrumentation. Do not claim speed or memory improvements without measured evidence. No numerical performance threshold has been agreed; report reproducible results and overhead honestly.
+
+10. MANDATORY ACCEPTANCE CRITERIA AC-01: Struct controller example compiles; dependencies are declared once and accessed directly. AC-02: GET and POST hello return the specified JSON and invoke the same original method. AC-03: Route prefixes, path parameters, other supported methods, no-input handlers and explicit binding overrides work. AC-04: Invalid macros have compile-fail tests; duplicate routes fail before listening. AC-05: Controller and required provider construction counters remain one after 1,000 concurrent requests. AC-06: Shared service identity is stable within an application; independent builds have distinct identities unless explicitly shared. AC-07: Recursive constructor dependencies initialize in topological order; trait bindings and instance registration work. AC-08: Missing dependencies, duplicates, cycles and provider failures return actionable startup errors without hangs or unexpected panics. AC-09: Async startup/shutdown hooks execute in documented order; partial startup failure rolls back initialized resources. AC-10: Instrumentation verifies zero request-time DI resolutions on the normal handler path. AC-11: Explicit factories create independent short-lived objects when requested. AC-12: Direct controller tests and trait mock replacement work without container, router or TCP listener. AC-13: Production router GET/POST integration tests run in memory without network or database access. AC-14: RequestContextAccessor is automatically injected into controllers and shared services. AC-15: At least 1,000 concurrent requests with unique IDs, URLs and payloads demonstrate zero context leakage; same request shares context identity. AC-16: Original relative URL including query survives nested routing; metadata and route parameters are correct. AC-17: Buffered body is byte-identical and repeatedly readable without breaking DTO extraction; oversize body returns 413. AC-18: Streaming body is not automatically fully buffered; consumption and context availability are documented and tested. AC-19: Explicit child-task context propagation works; unpropagated tasks and non-HTTP calls return typed missing-context errors. AC-20: Drop counters verify context ownership release on success, failure and cancellation when no external owners remain. AC-21: Mock context supports direct service tests; DI operates independently of Axum. AC-22: MANDATORY RFC 9457 RELEASE GATE: test every applicable status mapping in section 8, routing fallbacks, extractor and middleware rejections, application errors, correct media type, top-level object, valid URI references, status consistency, about:blank title, extensions, sensitive-data exclusion, required headers and bodyless HEAD behavior. AC-23: Real-server smoke test verifies TCP and graceful shutdown; both runtime entry modes work and incompatible nested runtime usage returns a clear error. AC-24: No framework-owned unsafe, Box::leak, thread-per-request implementation or blocking async example handlers. AC-25: Reproducible benchmark report includes all specified metrics and baselines available; any omitted baseline is explicitly explained. AC-26: cargo build –workspace, cargo build –workspace –release, cargo test –workspace, cargo fmt –all – –check and cargo clippy –workspace –all-targets – -D warnings pass. AC-27: All documented examples compile and execute; documentation covers startup DI, lifecycle, request context, errors, testing and limitations.
+
+11. DELIVERABLES AND DEFINITION OF DONE Deliver a Cargo workspace with framework-di, framework-core, framework-macros and example-app, complete source, demo Cargo.lock, README, automated tests, benchmark scripts and reports. No TODO, unimplemented! or placeholder implementation in mandatory functionality. All acceptance criteria must pass. API snippets are target contracts, not tested implementation. ORM, full authentication providers, custom database drivers and automatic OpenAPI generation are outside initial scope.

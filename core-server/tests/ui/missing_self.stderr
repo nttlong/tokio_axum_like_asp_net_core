@@ -1,0 +1,5 @@
+error: `#[route]` methods must take `&self`: one controller instance serves all requests
+ --> tests/ui/missing_self.rs:9:14
+  |
+9 |     async fn list() -> Vec<i32> {
+  |              ^^^^

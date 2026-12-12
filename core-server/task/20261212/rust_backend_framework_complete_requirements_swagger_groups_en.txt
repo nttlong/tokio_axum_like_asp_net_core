@@ -1,0 +1,602 @@
+RUST BACKEND FRAMEWORK — REVISED SOFTWARE REQUIREMENTS SPECIFICATION Axum + Tokio + Hybrid Startup DI + Struct-based Controllers + Configuration-driven Infrastructure
+
+1.  OBJECTIVE AND SUPERSESSION Build a reusable Rust backend framework inspired by Uber Dig/Fx constructor injection, not ASP.NET Core request-scoped DI. This specification supersedes the previous framework, static-controller and request-context requirements wherever they conflict. Struct-based controllers and mandatory RFC 9457 compliance are retained.
+
+2.  TECHNOLOGY AND ARCHITECTURE
+
+-   Rust edition 2024, Axum, Tokio, Serde, Tower; procedural macros using syn, quote and proc-macro2.
+-   Separate DI core, HTTP framework and procedural macro crates. DI MUST operate without Axum or HTTP.
+-   Use Axum routing and Tokio scheduling; no separate HTTP engine or OS thread per request.
+-   No unsafe code, Box::leak or artificial lifetime extension in framework-owned code. Do not block async workers; use appropriate blocking executors.
+-   Shared services and controllers MUST be Send + Sync; HTTP handler futures MUST satisfy Axum requirements.
+-   Support application-owned runtime through run() and externally managed runtime through run_async().await. Synchronous run MUST reject an incompatible active runtime without panicking.
+
+3.  STARTUP DEPENDENCY INJECTION
+
+-   Register services using provide!(server, ServiceA, ServiceB, ...), generated constructors, custom factories, existing instances and explicit trait bindings. Resolve the dependency graph before accepting requests.
+-   Each required provider MUST execute once per successful application build. Dependencies are constructed in topological order. Unused providers need not execute; document validation of unused registrations.
+-   One shared instance per registered service identity per application. No global process-wide singleton requirement. Separate applications MUST have independent graphs unless an instance is explicitly shared.
+-   Support recursive constructor injection, concrete types, Arc, fallible constructors and explicit async initialization/lifecycle hooks.
+-   Detect missing dependencies, duplicate registrations, cycles and constructor failures before listening; return actionable errors including dependency chains. Never silently overwrite registrations.
+-   Use compile-time generated metadata or typed provider adapters; no runtime reflection. Rust cannot inspect arbitrary constructor signatures via reflection. The target provide API MUST be implemented for documented supported signatures, with explicit adapters or macros for unsupported signatures.
+-   No mandatory Scoped, Transient, Inject, request DI scope, service locator or per-request DI resolution. Controllers hold direct dependencies. Short-lived objects use explicit factories and ordinary ownership/RAII.
+-   Support test replacement of providers before build. The graph is immutable after successful build. No container lookup or global DI lock on the normal request path.
+-   Support ordered startup and reverse-order shutdown hooks, including asynchronous hooks, rollback of successfully initialized resources on startup failure, and graceful shutdown. Document hook failures and timeouts. Escaped Arc owners can extend object lifetime.
+
+4.  STRUCT-BASED CONTROLLERS (MANDATORY) The following is the required target API, not an existing implementation:
+
+    #[dto(input)]
+    pub struct HelloInput { pub name: String }
+
+    #[dto(output)]
+    pub struct HelloOutput { pub message: String }
+
+    #[injectable]
+    pub struct GreetService;
+    impl GreetService {
+        pub fn greet(&self, name: &str) -> String {
+            format!("Hello {name}")
+        }
+    }
+
+    #[controller("/api/users")]
+    pub struct UserController {
+        greet: Arc<GreetService>,
+        context: Arc<RequestContextAccessor>,
+    }
+
+    #[routes]
+    impl UserController {
+        #[route(path = "/hello", methods = [GET, POST])]
+        pub async fn hello(&self, input: HelloInput) -> HelloOutput {
+            HelloOutput { message: self.greet.greet(&input.name) }
+        }
+
+        #[route(path = "/url", methods = [GET])]
+        pub async fn url(&self) -> Result<UrlOutput, AppError> {
+            let ctx = self.context.current()?;
+            Ok(UrlOutput { url: ctx.relative_url().to_owned() })
+        }
+    }
+
+    #[dto(output)]
+    pub struct UrlOutput { pub url: String }
+
+-   Declare dependencies once as struct fields. Generate constructor, provider metadata, HTTP adapters and route registration. Preserve original methods and signatures for direct calls. No per-handler injection list.
+-   Controller MUST be constructed once per application build and shared across requests; no per-request controller construction. Application-owned Arc is preferred over global static storage.
+-   No request-specific mutable state in shared controller/service fields. Use local variables or request context. Shared mutable application state must be synchronized appropriately.
+-   GET/DELETE default to query DTOs; POST/PUT/PATCH default to JSON DTOs. Support explicit path parameters, no-input handlers, route prefixes, multiple methods, DTO and Result<DTO, AppError> returns. Support explicit overrides of input binding and response status/media type.
+-   Generate separate HTTP adapters for GET and POST that call the same business method. Reject duplicate method/path combinations and invalid macro declarations.
+-   GET /api/users/hello?name=John and POST /api/users/hello with Content-Type: application/json and body {“name”:“John”} MUST both return 200 application/json with {“message”:“Hello John”}. No mandatory success envelope. Respect bodyless statuses and HEAD.
+
+5.  SERVER AND REGISTRATION Target API:
+
+    #[tokio::main]
+    async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        let mut server = Server::new("0.0.0.0", 8080);
+        server.load_config("application.yaml")?;
+        provide!(server, GreetService);
+        server.add_controller::<UserController>();
+        server.run_async().await?;
+        Ok(())
+    }
+
+Example recursive provider:
+
+    #[injectable]
+    pub struct UserRepository {
+        database: Arc<dyn Database>,
+    }
+
+    #[injectable]
+    pub struct UserService {
+        repository: Arc<UserRepository>,
+    }
+
+    provide!(server, UserRepository, UserService);
+
+- #[injectable] MUST generate a typed constructor and dependency metadata from struct fields. Arc<T> and Arc<dyn Trait> are supported dependency declarations. Do not require duplicate dependency lists or handwritten constructors for ordinary injectable structs. #[controller] includes equivalent injection functionality. Support unit structs, explicit custom factories for non-injected state, fallible and asynchronous initialization, and compile-time diagnostics for unsupported declarations.
+- provide! MUST register multiple types, independently of registration order. Custom factory and existing-instance registration MUST remain available. Generated metadata MUST support explicit trait bindings without relying on Rust runtime reflection or generic unsizing assumptions.
+- RequestContextAccessor is registered automatically. Explicit controller registration is sufficient. Support route groups and application/group middleware.
+- build_router().await MUST build the production router without binding a socket. run_async MUST reuse the same build pipeline. Each built application owns its graph; document repeated build semantics.
+
+6.  REQUEST CONTEXT WITHOUT REQUEST DI
+
+-   Provide one application-owned RequestContextAccessor, injectable directly into any shared controller or service. current() returns a typed Result containing a handle to the current request context; no panic outside a request.
+-   Create an isolated context for each request. Use Tokio task-local scope around the request execution pipeline, not OS thread-local storage. No DI container or service graph creation per request.
+-   Provide request ID, method, original URI, original relative URL including query string, path, matched route, route/query parameters, headers, content type/length, cookies, client IP when available, authenticated identity/claims when available, start time, cancellation status and thread-safe custom attributes. Document availability by middleware phase and trusted proxy policy.
+-   Preserve original relative URL under nested routers and rewrites. Do not confuse route pattern with actual URL.
+-   Buffered bodies preserve original bytes, support repeated reads without breaking DTO deserialization, enforce configurable size limits and avoid unnecessary copying. Streaming endpoints MUST NOT automatically buffer entire bodies; document single-consumer semantics and explicit unavailable-body errors.
+-   Context metadata is immutable where practical. Never automatically log sensitive request data. No cross-request state leakage.
+-   tokio::spawn does not inherit task-local context. Provide explicit context propagation for request-bound child work; document cancellation, joining and streaming response polling behavior. Detached background tasks MUST NOT implicitly retain request context. Context access outside HTTP or test scope returns a typed error.
+-   Release framework ownership on completion, error and cancellation; document escaped Arc lifetime. Do not claim that cancellation always detects a disconnected client immediately.
+-   Provide a test context builder and an in-memory scope helper for direct tests. Non-HTTP jobs use the same application services without requiring a request context.
+
+7.  TESTABILITY
+
+-   Generated constructors MUST accept direct dependencies, including trait mocks, without a container or server.
+-   Direct test example:
+
+    #[tokio::test]
+    async fn hello_direct() {
+        let controller = UserController::new(
+            Arc::new(GreetService::new()),
+            Arc::new(RequestContextAccessor::new()),
+        );
+        let result = controller.hello(HelloInput { name: "John".into() }).await;
+        assert_eq!(result.message, "Hello John");
+    }
+
+-   Provide trait-based mock examples and context-dependent service tests using a test context scope.
+-   Integration tests MUST use the actual router with tower::ServiceExt::oneshot and no TCP listener, real database or network connection. Assert status, headers and JSON body for both GET and POST. A separate TCP smoke test verifies listener and graceful shutdown.
+
+8.  HTTP RESPONSE AND ERROR STANDARD (MANDATORY RFC 9457 COMPLIANCE)
+
+-   RFC 9457 (Problem Details for HTTP APIs) compliance is a mandatory release gate, not an optional feature. The framework MUST implement RFC 9457, which obsoletes RFC 7807, together with RFC 9110 HTTP Semantics.
+-   MUST implement a reusable ProblemDetails model and centralized error conversion. Problem type identifiers MUST be stable URI references; absolute URIs are preferred. For about:blank, the title SHOULD match the recommended HTTP status phrase (localized where appropriate). Consumers MUST NOT be required to parse detail to determine the problem type. Unknown extension members MUST be ignored by consumers. Extension members MUST NOT conflict with standard members.
+-   The framework MUST document each custom problem type, its meaning, recommended HTTP status and extensions. Problem type URIs under framework control SHOULD resolve to human-readable documentation.
+-   Error responses MUST NOT be wrapped in a custom JSON envelope. The Problem Details object MUST be the top-level JSON object.
+-   Every framework-generated HTTP error response (4xx/5xx) with a body shall use Content-Type: application/problem+json, including routing failures, extractor rejections, middleware rejections, request context failures and application errors. Respect HTTP rules that prohibit a response body, including HEAD.
+-   Centralize error conversion through AppError/IntoResponse and appropriate rejection adapters and fallbacks. Do not rely on Axum’s default plain-text rejection bodies.
+-   This framework’s stricter problem schema requires type, title and status; detail and instance are optional. RFC 9457 itself does not require all these members. Use stable URI references for type, or about:blank for generic HTTP errors. Title is a stable human-readable summary; status must equal the actual HTTP status. Detail describes the occurrence safely. Instance, when present, is a URI reference identifying the occurrence.
+-   Validation errors may include an errors extension mapping field names to arrays of messages. This is a framework convention, not a mandatory RFC field.
+-   Never expose stack traces, secrets, SQL statements or internal exception details. Preserve protocol-required headers (e.g. Allow for 405 and WWW-Authenticate for 401 where applicable).
+-   Support application-level and route-group middleware using Axum/Tower.
+
+Example: HTTP/1.1 400 Bad Request Content-Type: application/problem+json
+
+{ “type”: “https://example.com/problems/validation-error”, “title”: “Validation failed”, “status”: 400, “detail”: “One or more input fields are invalid.”, “instance”: “/problems/occurrences/12345”, “errors”: {“name”: [“Name is required.”]} }
+
+The example URI domain is a placeholder; production problem types shall use documented stable identifiers.
+
+Required status mapping: 400 — invalid query, malformed JSON or application validation failure 401 — authentication required on protected routes 403 — access denied on authorized routes 404 — route or resource not found 405 — method not allowed (preserve Allow) 409 — application conflict 413 — request body exceeds configured limit 415 — missing/unsupported JSON media type for JSON endpoints 422 — syntactically valid JSON incompatible with the DTO 500 — unexpected internal error
+
+The 400/422 distinction and validation extension are explicit framework policies, not universal RFC requirements. Transport failures before HTTP request processing, disconnected clients and failures after response headers are sent cannot always be converted to Problem Details. Authentication errors from supported identity providers are subject to the same HTTP error policy.
+
+References: https://www.rfc-editor.org/rfc/rfc9457.html https://www.rfc-editor.org/rfc/rfc9110.html
+
+9.  PERFORMANCE AND SAFETY
+
+-   Compare raw Axum, the new framework and (if implemented) a request-scoped controller baseline using identical business logic, context behavior, payloads and release settings.
+-   Measure throughput, p50/p95/p99 latency, CPU, RSS, allocations/request and error rate at concurrency 1, 100, 1000 and 2000 where hardware permits. Separate startup time, direct handler, in-memory router and TCP measurements. Record hardware, versions, warm-up, duration and at least three runs.
+-   Demonstrate no per-request DI lookup, controller construction or shared service construction using instrumentation. Do not claim speed or memory improvements without measured evidence. No numerical performance threshold has been agreed; report reproducible results and overhead honestly.
+
+10. MANDATORY ACCEPTANCE CRITERIA AC-01: Struct controller example compiles; dependencies are declared once and accessed directly. AC-02: GET and POST hello return the specified JSON and invoke the same original method. AC-03: Route prefixes, path parameters, other supported methods, no-input handlers and explicit binding overrides work. AC-04: Invalid macros have compile-fail tests; duplicate routes fail before listening. AC-05: Controller and required provider construction counters remain one after 1,000 concurrent requests. AC-06: Shared service identity is stable within an application; independent builds have distinct identities unless explicitly shared. AC-07: Recursive constructor dependencies initialize in topological order; trait bindings and instance registration work. AC-08: Missing dependencies, duplicates, cycles and provider failures return actionable startup errors without hangs or unexpected panics. AC-09: Async startup/shutdown hooks execute in documented order; partial startup failure rolls back initialized resources. AC-10: Instrumentation verifies zero request-time DI resolutions on the normal handler path. AC-11: Explicit factories create independent short-lived objects when requested. AC-12: Direct controller tests and trait mock replacement work without container, router or TCP listener. AC-13: Production router GET/POST integration tests run in memory without network or database access. AC-14: RequestContextAccessor is automatically injected into controllers and shared services. AC-15: At least 1,000 concurrent requests with unique IDs, URLs and payloads demonstrate zero context leakage; same request shares context identity. AC-16: Original relative URL including query survives nested routing; metadata and route parameters are correct. AC-17: Buffered body is byte-identical and repeatedly readable without breaking DTO extraction; oversize body returns 413. AC-18: Streaming body is not automatically fully buffered; consumption and context availability are documented and tested. AC-19: Explicit child-task context propagation works; unpropagated tasks and non-HTTP calls return typed missing-context errors. AC-20: Drop counters verify context ownership release on success, failure and cancellation when no external owners remain. AC-21: Mock context supports direct service tests; DI operates independently of Axum. AC-22: MANDATORY RFC 9457 RELEASE GATE: test every applicable status mapping in section 8, routing fallbacks, extractor and middleware rejections, application errors, correct media type, top-level object, valid URI references, status consistency, about:blank title, extensions, sensitive-data exclusion, required headers and bodyless HEAD behavior. AC-23: Real-server smoke test verifies TCP and graceful shutdown; both runtime entry modes work and incompatible nested runtime usage returns a clear error. AC-24: No framework-owned unsafe, Box::leak, thread-per-request implementation or blocking async example handlers. AC-25: Reproducible benchmark report includes all specified metrics and baselines available; any omitted baseline is explicitly explained. AC-26: cargo build --workspace, cargo build --workspace --release, cargo test --workspace, cargo fmt --all – --check and cargo clippy --workspace --all-targets -- -D warnings pass. AC-27: All documented examples compile and execute; documentation covers startup DI, lifecycle, request context, errors, testing and limitations.
+
+11. DELIVERABLES AND DEFINITION OF DONE Deliver a Cargo workspace with framework-di, framework-core, framework-macros and example-app, complete source, demo Cargo.lock, README, automated tests, benchmark scripts and reports. No TODO, unimplemented! or placeholder implementation in mandatory functionality. All acceptance criteria must pass. API snippets are target contracts, not tested implementation. ORM and writing custom database drivers from scratch are outside initial scope. Automatic OpenAPI generation and Swagger UI are mandatory under section 23. Infrastructure adapters and their acceptance tests are governed by sections 12–14.
+
+
+12. CONFIGURATION-DRIVEN INFRASTRUCTURE (MANDATORY)
+
+12.1 Objective
+All infrastructure integrations MUST use provider-neutral contracts and configuration-selected implementations. A deployment MUST be able to select any supported compatible provider using external YAML and an application restart, without editing source, recompiling, relinking, rebuilding a container image or replacing the application executable. The same release artifact MUST contain all advertised built-in providers for its target platform. Only selected providers and their required dependencies may initialize or connect. Hot reload and loading arbitrary new providers after release are not required. A provider not shipped in the release cannot be enabled by configuration alone.
+
+12.2 Provider coverage
+The following is the target built-in provider catalog. All listed categories are subject to the abstraction rule, including future infrastructure categories. Each advertised provider MUST have a working adapter and contract tests; no placeholder adapters or silent fallback. The catalog below is a proposed implementation scope, not a claim of existing support.
+
+- Messaging: Kafka, RabbitMQ, NATS JetStream, Redis Streams.
+- Database: PostgreSQL, SQL Server, MySQL, SQLite.
+- Cache: Redis, Valkey, in-memory.
+- File/object storage: local filesystem, SFTP, S3-compatible storage (including MinIO), Azure Blob.
+- Search: Elasticsearch, OpenSearch.
+- Identity: local identity, LDAP, OIDC (including Keycloak).
+- Email: SMTP, HTTP API through a documented supported adapter.
+- Secrets: environment, file, Vault.
+- Distributed locking: Redis, database, etcd.
+- Telemetry: OpenTelemetry, console, file.
+- AI: OpenAI, Azure OpenAI, Ollama.
+
+Define a versioned contract and capability matrix per category. Additional providers MUST implement the same contract and register through a documented extension API. The built-in approach is mandatory for advertised no-rebuild switching; dynamic plugins are optional future work and must not depend on an assumed stable Rust ABI.
+
+12.3 Configuration and selection
+- External YAML MUST support typed validation, provider-specific settings, environment variable substitution, secret references and named instances when multiple connections of the same category are needed. Define deterministic precedence and reject unknown providers, invalid values, ambiguous bindings and missing required settings. Never log secrets. Resolve bootstrap secret dependencies explicitly and detect cycles.
+- Select providers once at startup. Register the selected implementation under its abstraction before graph resolution. Construct only selected instances, validate required capabilities, execute startup checks with bounded timeouts, and fail before accepting traffic when required infrastructure cannot initialize.
+- Do not silently substitute an in-memory or other provider on failure. Support explicit disabling of unused categories. Document configuration schema, defaults, TLS, authentication, connection pooling, retry limits, timeouts and health checks per adapter where applicable.
+- Business services and controllers MUST NOT import provider-specific clients, inspect provider names or branch on infrastructure vendors. Provider-specific behavior belongs inside adapters. Test factories may replace abstractions without network access.
+
+Example external application.yaml (illustrative settings contract):
+
+    infrastructure:
+      messaging:
+        provider: kafka
+        kafka:
+          brokers: ["kafka:9092"]
+      cache:
+        provider: redis
+        redis:
+          url: "${REDIS_URL}"
+      storage:
+        provider: sftp
+        sftp:
+          host: files.internal
+          username: "${SFTP_USER}"
+          private_key_file: /run/secrets/sftp_key
+          known_hosts_file: /etc/app/known_hosts
+      database:
+        provider: postgresql
+        postgresql:
+          url: "${DATABASE_URL}"
+
+Alternative messaging configuration in the SAME binary:
+
+    messaging:
+      provider: rabbitmq
+      rabbitmq:
+        url: "${RABBITMQ_URL}"
+
+The alternative replaces the messaging block under infrastructure. No source or build changes are allowed.
+
+12.4 Semantic portability
+Provider interchangeability is guaranteed only for the documented common contract and required capabilities. Define messaging delivery, acknowledgments, retries, ordering, durability, replay, consumer semantics and idempotency explicitly. Do not pretend Kafka partitions and RabbitMQ queues are identical. Reject incompatible capability requirements at startup. Apply equivalent rules to database transactions, SQL dialects, storage semantics, cache TTL, distributed locking guarantees, search and identity. Provider-neutral query/repository APIs or prepackaged dialect implementations are required for portable database operations; arbitrary vendor SQL is not automatically portable. Data migration, broker backlog transfer, schema migration and external resource provisioning are separate deployment operations; configuration switching alone does not migrate data. Document these prerequisites and test them where applicable.
+
+13. HYBRID DI AND COMPILE-TIME GENERATION (MANDATORY)
+
+13.1 Compile time
+Procedural macros MUST generate typed constructors, dependency descriptors, typed resolution adapters, controller HTTP adapters and route registration. Preserve original business methods for direct tests. Use concrete types and static dispatch by default for business logic. Validate macro syntax and types at compile time; configuration-dependent bindings, missing providers and cycles are validated at startup. No runtime reflection.
+
+13.2 Startup
+Load configuration, select providers, register typed abstraction bindings, validate the graph and capabilities, construct shared instances in dependency order, execute lifecycle hooks, build the router and only then accept requests. All shared services, providers and controllers are application singletons. The graph is immutable after build. Short-lived objects use explicit factories and RAII, not scoped/transient DI.
+
+13.3 Request path
+Inject Arc<T> for concrete services and Arc<dyn Trait> for configurable abstractions directly into fields. Normal request processing MUST NOT read YAML, select providers, resolve DI, create scopes, construct singleton objects or acquire a global DI lock. Provider method calls use the already selected instance. Provider-internal pooling, synchronization and request-context creation are allowed. Dynamic dispatch is permitted at configurable boundaries; do not require it for every business service. Async trait contracts MUST be dyn-compatible when used as trait objects, with Send futures where required. Use explicit boxed futures or an appropriate adapter such as async_trait when necessary; measure allocation and dispatch overhead rather than claiming zero cost.
+
+Example target API:
+
+    #[injectable]
+    pub struct OrderService {
+        validator: Arc<OrderValidator>,
+        broker: Arc<dyn MessageBroker>,
+        cache: Arc<dyn Cache>,
+        storage: Arc<dyn FileStorage>,
+    }
+
+    #[controller("/api/orders")]
+    pub struct OrderController {
+        service: Arc<OrderService>,
+        context: Arc<RequestContextAccessor>,
+    }
+
+    #[routes]
+    impl OrderController {
+        #[route(path = "/create", methods = [POST])]
+        pub async fn create(&self, input: CreateOrderInput)
+            -> Result<CreateOrderOutput, AppError> {
+            self.service.create(input).await
+        }
+    }
+
+    #[tokio::main]
+    async fn main() -> Result<(), AppError> {
+        let mut server = Server::new("0.0.0.0", 8080);
+        server.load_config("application.yaml")?;
+        provide!(server, OrderValidator, OrderService);
+        server.add_controller::<OrderController>();
+        server.run_async().await
+    }
+
+The framework automatically binds configured infrastructure abstractions. These snippets define target API shape; the delivered workspace MUST include complete compiling examples and actual adapter implementations.
+
+14. ADDITIONAL MANDATORY ACCEPTANCE CRITERIA
+AC-28: provide! registers multiple injectable types in arbitrary order; generated constructors and metadata resolve recursive dependencies without handwritten constructors or duplicate dependency lists.
+AC-29: Compile-fail tests cover invalid injectable declarations; custom sync, fallible and async factories and trait bindings work.
+AC-30: Run the exact same executable (verify SHA-256 before and after) with Kafka and RabbitMQ YAML configurations. Publish and consume through the same business code against both actual brokers; verify the documented common semantics. No rebuild or source change.
+AC-31: For every listed infrastructure category, demonstrate switching between its supported compatible providers with the same executable and contract tests. Each advertised adapter passes real integration tests against its target infrastructure; mock tests alone are insufficient. Document required external test environments.
+AC-32: Verify unselected providers have zero initialization calls and no connections; selected required providers initialize once per application.
+AC-33: Invalid YAML, unknown provider, missing secrets, ambiguous named binding, unavailable required provider and incompatible capabilities fail with actionable sanitized errors before listening.
+AC-34: Verify 1,000 concurrent requests cause zero configuration reads, provider selections, DI resolutions and singleton constructions after startup; request contexts remain isolated.
+AC-35: Verify business and controller modules have no provider-specific imports or vendor-selection branches; direct mock injection and TCP-independent router tests continue to pass.
+AC-36: Test configuration precedence, environment substitution, secret redaction, TLS settings, named instances and explicit disabling of unused infrastructure.
+AC-37: Document and test the common capability contract, unsupported operations, migration prerequisites and failure behavior for each provider. No silent degradation of required semantics.
+AC-38: Benchmark concrete direct calls versus trait-object calls, including async future allocation where applicable; compare startup and request-path overhead separately. Retain section 9 benchmark requirements. No unmeasured performance guarantees.
+AC-39: Verify graceful shutdown and rollback close initialized provider resources in reverse dependency order, subject to documented ownership and timeout rules.
+AC-40: Deliver example YAML files, configuration schema, provider catalog, capability matrices, integration test setup and reproducible same-binary switching instructions. All earlier acceptance criteria remain mandatory; sections 12–14 extend the definition of done.
+
+15. CONTROLLER-LEVEL AUTHENTICATION AND AUTHORIZATION (MANDATORY)
+
+15.1 Declarative security without inheritance
+Rust does not support struct inheritance. The framework MUST provide equivalent controller-wide security through reusable policy structs, procedural macros and Axum middleware or generated route guards. Retain struct-based controllers, provide!, startup DI, direct dependency fields and application singleton lifetimes.
+
+Required target API:
+
+    #[auth_policy]
+    pub struct BaseAuthController {
+        provider: Arc<dyn AuthenticationProvider>,
+    }
+
+    impl BaseAuthController {
+        pub async fn authenticate(
+            &self, context: &RequestContext,
+        ) -> Result<AuthenticatedIdentity, AppError> {
+            self.provider.authenticate(context).await
+        }
+    }
+
+    #[controller("/api/users")]
+    #[authorize(BaseAuthController)]
+    pub struct UsersController {
+        service: Arc<UserService>,
+    }
+
+    #[routes]
+    impl UsersController {
+        #[route(path = "/list", methods = [GET])]
+        #[privileges(READ)]
+        pub async fn list(&self) -> Result<Vec<User>, AppError> {
+            self.service.list().await
+        }
+
+        #[route(path = "/create", methods = [POST])]
+        #[privileges(CREATE)]
+        pub async fn create(&self, input: CreateUserInput)
+            -> Result<User, AppError> {
+            self.service.create(input).await
+        }
+    }
+
+    provide!(server, BaseAuthController, UserService);
+    server.add_controller::<UsersController>();
+
+- #[auth_policy] MUST generate constructor and dependency metadata equivalent to #[injectable], plus a typed authentication adapter. The returned verified identity MUST be installed in the current request context by the framework before authorization or handler execution.
+- #[authorize(PolicyType)] MUST apply to EVERY registered HTTP handler and HTTP method of the annotated controller, including subsequently added handlers, nested routes and generated HEAD handlers where applicable. No manual authentication call in business methods. No implicit anonymous override. Public endpoints may be placed in separate explicitly public controllers.
+- Support multiple ordered controller policies using repeated #[authorize(...)] attributes. Authentication MUST precede identity-dependent authorization. All applicable policies must succeed (AND semantics). Handler-level permission declarations add requirements and MUST NOT weaken controller-level protection. Support custom authorization policies through a documented typed policy contract.
+- Procedural macros MUST preserve and consume helper attributes correctly regardless of supported macro expansion order; unsupported combinations MUST produce clear diagnostics rather than silently discard security. Route registration MUST retain security metadata. Fail closed on missing, invalid, duplicate/ambiguous or incompatible required policy bindings before listening. No configuration option may silently disable declared protection.
+
+15.2 Authentication provider abstraction and configuration
+- AuthenticationProvider and AuthorizationProvider MUST expose documented dyn-compatible, Send + Sync contracts. Select implementations at startup through external YAML and inject directly. No vendor-specific imports or provider selection in controllers. Support JWT bearer validation and OIDC-compatible bearer token validation, including opaque-token introspection where supported and explicitly configured. OIDC discovery/JWKS and local JWT validation are distinct supported mechanisms; do not treat arbitrary tokens as interchangeable.
+- Validate signatures, allowed algorithms, issuer, audience, expiration and not-before claims as applicable; reject unsigned or otherwise untrusted tokens. Validate opaque tokens through the configured trusted authority. Enforce bounded network timeouts, secure TLS and safe key rotation/cache behavior. Never trust unverified claims. Never log raw tokens or credentials.
+- Authorization MUST use verified request identity and documented permission/role mapping. Deny by default when required permissions cannot be established. Provider outages MUST fail closed, not grant access. Distinguish invalid credentials, insufficient permission and infrastructure failure.
+
+Example YAML (alternative configurations for the same executable):
+
+    security:
+      authentication:
+        provider: jwt
+        jwt:
+          issuer: https://issuer.example.com
+          audience: users-api
+          public_key_file: /run/secrets/jwt-public.pem
+
+    security:
+      authentication:
+        provider: oidc
+        oidc:
+          issuer: https://sso.customer.example
+          audience: users-api
+
+The examples are alternative configurations, not two simultaneous YAML blocks. Actual provider settings and permission mapping MUST be documented. Switching supported providers requires only external configuration and restart, subject to compatible token and identity contracts; no source change or rebuild. Integrate security providers with sections 12 and 13.
+
+15.3 Request execution and error handling
+- Establish RequestContext before security policy execution. Authenticate before permission checks and before protected handler invocation or business side effects. Avoid unnecessary body parsing before authentication where feasible. Store identity only in isolated request context, never in singleton fields. Policies may be asynchronous and MUST NOT block Tokio workers.
+- Missing, malformed, expired or invalid bearer credentials MUST return 401 with an appropriate WWW-Authenticate challenge. Valid identity lacking required permission MUST return 403. Authentication/authorization infrastructure failures MUST fail closed with a documented appropriate 5xx response. All error responses with bodies MUST comply with section 8 and RFC 9457, including application/problem+json, sanitized details and status consistency. Respect bodyless responses and applicable bearer challenge semantics (RFC 6750).
+- Authentication and authorization are enforced at the HTTP boundary; direct method calls remain available for unit tests and do not implicitly run HTTP middleware. Document this distinction. Test protected routes using the production router without TCP. Background jobs must use explicit security context or their own authorization boundary when required.
+
+15.4 Performance and lifecycle
+- Generate security adapters and policy metadata at compile time. Resolve and construct policies and selected providers once per application at startup. Bind policies to routes before listening. No per-request DI lookup, YAML read, policy construction, provider selection or global DI lock. Per-request token validation and permission evaluation remain necessary; provider-internal caching and synchronization are permitted under documented security rules.
+- Benchmark protected versus unprotected routes with equivalent business logic; separate framework policy dispatch overhead from cryptographic verification and external identity-provider I/O. Report latency, throughput and allocations without claiming zero overhead.
+
+16. ADDITIONAL SECURITY ACCEPTANCE CRITERIA (MANDATORY)
+AC-41: The struct-based controller and auth policy example compiles with generated constructors and provide! registration. No inheritance or per-handler authentication call is required.
+AC-42: Every method of a protected controller rejects missing and invalid credentials; adding a new handler or generated HEAD route cannot bypass protection. Verify the protected handler is never invoked on rejection.
+AC-43: Valid credentials permit access only when all applicable policies and permissions succeed. Missing permission returns 403; multiple policies run in documented order and short-circuit on failure.
+AC-44: Missing policy/provider, incompatible capability, invalid configuration and invalid security macro combinations fail at compile time or before listening as appropriate. No silent fallback to anonymous access.
+AC-45: Test invalid signatures, disallowed algorithms, wrong issuer/audience, expired and not-yet-valid tokens, malformed bearer headers, key rotation and provider failure. Verify fail-closed behavior and absence of raw credentials in logs/errors.
+AC-46: Verify 401 challenges, 403 and provider failure responses satisfy RFC 9457 and section 8, including bodyless HEAD behavior.
+AC-47: Use the same executable (verify SHA-256) with supported JWT and OIDC configurations. Exercise actual validation paths and equivalent permission mappings without source changes or rebuilding.
+AC-48: Run at least 1,000 concurrent requests with distinct identities and permissions. Verify zero cross-request identity leakage and zero request-time DI resolutions, policy/provider constructions or configuration reads.
+AC-49: Direct controller and policy unit tests support injected mocks; production router tests cover authentication and authorization without TCP. Separate integration tests cover real supported identity providers.
+AC-50: Deliver security configuration examples, policy contracts, threat and failure behavior documentation, and reproducible security benchmarks. All AC-01 through AC-50 remain mandatory release gates.
+
+17. DTO CODE GENERATION (MANDATORY)
+
+- Provide #[dto], #[dto(input)] and #[dto(output)] to generate the appropriate Serde implementations. Developers MUST NOT need to write explicit Serialize/Deserialize derives for framework DTOs. The default #[dto] supports both directions. Nested types must implement the required traits, either through #[dto] or existing implementations. Arbitrary unannotated Rust structs cannot automatically acquire trait implementations merely by appearing in a handler signature.
+- Preserve ordinary Rust types, nested objects, arrays, optional fields and generic DTOs with appropriate trait bounds. Support documented Serde field customization and compile-time diagnostics. Deserialize each payload only once unless explicitly requested otherwise.
+- Replace explicit Serde derives in earlier framework DTO examples with #[dto(input)] or #[dto(output)].
+
+18. GENERIC UPLOAD AND FILE RESPONSE (MANDATORY)
+
+18.1 Built-in upload contract
+
+    pub struct UploadRequest<TData = ()> {
+        pub data: TData,
+        pub files: UploadFileCollection,
+    }
+
+- Only business data is generic. UploadFileCollection and UploadFile are framework-owned concrete types. No TFiles, #[file_dto] or developer-defined multipart extractor is required.
+- UploadFileCollection supports named groups of files, including multiple files with the same multipart field name. Provide get(key) -> Option<&UploadFile>, get_all(key) -> &[UploadFile], require(key) -> Result<&UploadFile, AppError>, contains, count, total_count, total_size, is_empty and iter. Missing optional groups return an empty slice or None as appropriate.
+- Support UploadRequest<()>, UploadRequest<EmployeeInfo> and UploadRequest<Vec<EmployeeInfo>>. For unit data, the JSON part may be omitted; otherwise exactly one JSON data part is required.
+- The default multipart field 'data' contains a complete JSON value produced by JSON.stringify on the frontend. Deserialize directly to TData, including nested objects and arrays. No manual form field extraction or flattening of business data. Support an explicit override of the JSON part name.
+
+    #[dto]
+    pub struct EmployeeInfo {
+        pub name: String,
+        pub address: AddressInfo,
+        pub departments: Vec<DepartmentInfo>,
+    }
+
+    #[route(path = "/upload", methods = [POST])]
+    #[privileges(CREATE | UPDATE)]
+    #[upload(
+        avatar(required = true, max_count = 1, max_size = "5MB",
+               extensions = ["jpg", "png"]),
+        documents(required = false, max_count = 10, max_size = "20MB")
+    )]
+    pub async fn upload(
+        &self,
+        input: UploadRequest<EmployeeInfo>,
+        ctx: RequestContext<AppRequestData>,
+    ) -> Result<EmployeeOutput, AppError> {
+        self.service.upload(input.data, input.files).await
+    }
+
+Frontend example:
+
+    const form = new FormData();
+    form.append("data", JSON.stringify(employeeInfo));
+    form.append("avatar", avatarFile);
+    for (const file of documents) form.append("documents", file);
+    await fetch("/api/employees/upload", { method: "POST", body: form });
+
+18.2 Upload validation and resource ownership
+- Generate group validation metadata at compile time. Support required/optional groups, min_count, max_count, per-file size, allowed extensions and media types. Required means at least one unless a larger minimum is specified. Reject contradictory rules at compile time. Document size units.
+- Enforce bounded aggregate request size, file count, JSON part size, multipart header size, timeouts and temporary storage quotas. Reject undeclared groups by default, duplicate JSON parts, excess files and malformed multipart/JSON. Never silently discard excess files.
+- Authenticate and authorize before consuming protected upload bodies. Stream file parts to bounded temporary storage or an explicitly configured streaming sink; no mandatory whole-file buffering. Apply backpressure and cancellation. Clean up temporary resources on success, rejection, failure and cancellation unless ownership is explicitly transferred. Document partial sink rollback limitations.
+- UploadFile exposes original filename, content type, actual size, extension, bounded bytes(), open_stream() and save_to() operations. Treat client filename and MIME metadata as untrusted. Prevent path traversal; support content validation and scanning hooks. Never use arbitrary client paths as storage destinations.
+- Map malformed payloads to 400, size violations to 413, unsupported media to 415 and semantic validation failures to 422 as appropriate; use RFC 9457 and preserve required headers.
+
+18.3 Built-in FileResponse
+- Provide FileResponse::download(file) and FileResponse::inline(file), accepting a documented file source abstraction compatible with configured storage providers. Developers need not manually construct HTTP streaming bodies.
+- Generate safe Content-Disposition, Content-Type and Content-Length when known. Support HEAD and byte ranges for capable sources, including 206, Content-Range and 416 for unsatisfiable supported ranges. Document unsupported-range behavior; do not falsely advertise range support. Stream with bounded memory, backpressure and cancellation. Do not require loading the entire file into RAM.
+- Before headers are committed, failures use RFC 9457. After commitment, abort the stream and record a sanitized error; do not attempt to replace the response with a problem document.
+
+19. CRUD PRIVILEGES AND CUSTOM PERMISSIONS (MANDATORY)
+
+- Supersede earlier #[permission("...")] examples with #[privileges(...)]. Preserve controller-level policy enforcement. Expose a built-in Privilege enum and PrivilegeFlags bitmask (u64), with stable distinct bits for READ, CREATE, UPDATE, DELETE, EXECUTE, APPROVE, REJECT, IMPORT, EXPORT and PRINT. WRITE is the composite CREATE | UPDATE | DELETE, not an independent bit. Expose documented constants and bitwise OR support. Use bitflags internally if appropriate; no developer dependency on it is required.
+- #[privileges()] infers privileges from the handler name, not the HTTP verb. Use exact names or underscore-delimited prefixes: get/list/search/find/count -> READ; create/add/insert -> CREATE; update/edit/modify/patch -> UPDATE; delete/remove -> DELETE; write -> WRITE; execute/run -> EXECUTE; approve/reject/import/export/print -> corresponding flags. Unknown or ambiguous names MUST fail compilation. Explicit declarations override inference, never controller policy.
+- Support #[privileges(CREATE | UPDATE)], #[privileges(DELETE | UPDATE)], #[privileges("execute-server", "restart-server")] and #[privileges(UPDATE | EXECUTE, "restart-server")]. Custom strings are not limited by the bitmask width. Validate empty/unknown built-in tokens and malformed declarations at compile time.
+- Default matching is ALL: (granted & required) == required and every custom privilege is granted. Support explicit all and any modes, e.g. #[privileges(any = CREATE | UPDATE)] and #[privileges(all = CREATE | UPDATE)]. ANY means at least one declared built-in or custom privilege matches, including mixed requirements. Reject empty explicit requirements. Bitwise OR combines flags; it does not by itself mean ANY authorization.
+- Generate immutable static EndpointMetadata and PrivilegeRequirement, including controller name, handler name, route pattern, HTTP methods, built-in mask, custom string slice and matching mode. Expose endpoint catalog for RBAC synchronization. No runtime parsing of privilege expressions.
+- Protected endpoints must have an explicit or inferred privilege requirement where the configured RBAC policy requires it; missing requirements fail closed before listening. Never silently bypass controller policies.
+
+20. GENERIC REQUEST CONTEXT (MANDATORY)
+
+    pub struct RequestContext<T = ()> {
+        inner: Arc<RequestContextInner<T>>,
+    }
+
+    pub struct AppRequestData {
+        pub tenant_id: i64,
+        pub language: String,
+        pub site_id: i64,
+    }
+
+    let mut server = Server::<AppRequestData>::new("0.0.0.0", 8080);
+
+    #[route(path = "/save", methods = [POST])]
+    #[privileges(CREATE | UPDATE)]
+    pub async fn save(
+        &self,
+        input: UserInput,
+        ctx: RequestContext<AppRequestData>,
+    ) -> Result<UserOutput, AppError> {
+        let user = ctx.current_user()?;
+        let view_id = ctx.header("X-View-Id");
+        let required = ctx.required_privileges();
+        let endpoint = ctx.endpoint();
+        let custom_data = ctx.data();
+        self.service.save(input).await
+    }
+
+- RequestContext<T> is an optional built-in handler parameter, automatically supplied by generated adapters, never deserialized from the request body or resolved through DI. Support no-context handlers and default T = (). Reject mismatched application context types with actionable diagnostics.
+- Provide current_user(), header(key), headers(), required_privileges(), granted_privileges(), endpoint(), controller_name(), handler_name(), route_pattern(), relative_url(), path(), method(), query(key), path_param(key), cookie(key), client_ip(), access_token(), request_id(), data() and cancellation_token(). Retain earlier buffered-body API and streaming restrictions. Header lookup is case-insensitive. Document multi-value headers/query semantics and trusted proxy rules.
+- required_privileges() references static generated metadata; granted_privileges() reflects verified authorization scope, not client claims. current_user() returns a typed error when identity is absent. Never log raw tokens or sensitive headers. Custom data access returns a typed reference, not an Any map.
+- Support a developer-registered typed context initializer, resolved at startup, with documented fallible/async initialization. Do not require T: Default. Create isolated base request metadata, authenticate, initialize identity-dependent custom data, evaluate RBAC, extract body and invoke handler. Use staged construction before publishing immutable finalized context; policies must have access to the appropriate stage. No partially initialized data exposed as verified identity.
+- Provide application-singleton RequestContextAccessor<T> using Tokio task-local scope. Services can inject Arc<RequestContextAccessor<AppRequestData>> and call current() without passing context through every service method. Preserve explicit child-task propagation and typed missing-context errors from section 6. Direct handler context and accessor refer to the same request state. Document streaming lifetime and cancellation.
+- For view-based RBAC, a policy may read X-View-Id, verified current user, endpoint, method and required privileges. Validate the user/tenant/view/endpoint/method/privilege relationship server-side. Never treat a supplied ViewId as proof of permission. Authentication precedes RBAC; both precede protected body processing.
+
+21. SINGLETON AND PERFORMANCE INVARIANTS
+
+- All controllers, services, policies and selected infrastructure providers remain application singletons. RequestContext<T>, DTOs and file resources are request-local; never store them in shared mutable controller fields.
+- Zero per-request DI resolution, singleton construction, configuration reads, provider selection and runtime reflection on the normal path. No global Mutex/RwLock for all request contexts. Provider-internal synchronization is permitted.
+- Generate route, DTO, privilege and upload validation adapters at compile time. Generic context uses static typing/monomorphization. Static endpoint metadata is referenced, never reconstructed per request.
+- Move request-owned metadata where possible; no unnecessary deep cloning or repeated deserialization. Share context through a lightweight Arc handle where ownership requires it; benchmark borrowed access, Arc access/clone and task-local access separately. Arc atomic reference counting and task-local lookup are not zero-cost.
+- Measure raw Axum versus framework with equivalent context, security and payload behavior. Report throughput, latency percentiles, allocations and memory; isolate context creation, privilege checking, custom initializer, upload/download throughput and concurrent streaming memory. Report test hardware, workload and release settings. No unmeasured latency or zero-overhead claims.
+
+22. ADDITIONAL ACCEPTANCE CRITERIA
+
+AC-51: DTO examples compile without explicit Serde derives; nested and generic JSON round trips work; invalid DTO definitions produce compile-time diagnostics.
+AC-52: UploadRequest<T> accepts one/multiple named files and nested JSON data without developer multipart parsing; unit and array data cases work.
+AC-53: Required/optional groups, count/size/type limits, duplicate data, unknown fields, malformed JSON and aggregate limits are tested; correct RFC 9457 errors returned.
+AC-54: Concurrent large uploads use bounded memory; cancellation, failure and success clean temporary resources according to ownership rules; path traversal attempts are rejected.
+AC-55: Download and inline streaming return correct headers and bytes; HEAD, supported ranges, 206/416, cancellation and post-commit failure behavior are tested.
+AC-56: CRUD inference, explicit OR flags, WRITE composite, custom/mixed privileges, ALL/ANY matching and unknown-name compile failures are tested.
+AC-57: Endpoint catalog and context expose identical static privilege metadata; no per-request metadata reconstruction or expression parsing.
+AC-58: Generic direct context and singleton accessor share request identity; headers, verified user, custom data, endpoint and privilege APIs work; no-context handlers remain supported.
+AC-59: Typed initializer failures fail closed; no Default bound is required; untrusted ViewId substitution and cross-tenant access are denied.
+AC-60: At least 1,000 concurrent requests with distinct identities, headers, privileges and custom data show no leakage, zero request-time DI resolutions, zero singleton constructions and zero provider selections/configuration reads.
+AC-61: Authentication and RBAC reject unauthorized uploads before application-level multipart consumption; direct unit tests and in-memory production-router tests remain supported.
+AC-62: Benchmark borrowed context, Arc context and task-local accessor with equivalent behavior; publish allocations, latency and throughput, including large-file streaming memory tests.
+AC-63: All new documented examples compile and execute; compile-fail tests cover invalid macro syntax and context type mismatch; all earlier applicable acceptance criteria remain mandatory. Sections 17–22 supersede conflicting older DTO, permission and context examples only; all other requirements remain in force.
+
+
+23. AUTOMATIC OPENAPI DOCUMENTATION AND SWAGGER UI (MANDATORY)
+
+23.1. Documentation generation
+- Provide built-in OpenAPI 3.1 generation and Swagger UI, with configurable paths (defaults: /openapi.json and /swagger).
+- Generate operation metadata and DTO schema implementations at compile time from existing controller, route, DTO, upload, authorization and privilege declarations. Assemble and validate the document once at startup from registered routes. No runtime reflection, per-request schema generation or duplicate mandatory Swagger annotations.
+- Document every registered public and protected application API, each HTTP method, path/query/header parameters, JSON request and response schemas, nested/generic DTOs, multipart uploads, binary downloads and streaming responses. Document the JSON-string multipart data part and named file groups with their required/optional and count constraints; provide working upload examples.
+- Document applicable RFC 9457 application/problem+json errors, including 401 and 403 for protected endpoints. Support optional developer descriptions and examples. Never expose secrets or real credentials in examples.
+
+23.2. Authentication and login form
+- Swagger UI MUST provide an interactive Login form, not merely a manual bearer-token input. For configured username/password login, provide username and masked password inputs, Login and Logout actions, and clear success/failure feedback.
+- Use the application's real configured authentication endpoint and request/response contract. Allow startup configuration of login endpoint, credential field mapping and token extraction; do not assume a universal login DTO or response shape. Never create a second authentication system or bypass application security.
+- For bearer authentication, automatically apply the returned access token to protected Try it out requests using Authorization: Bearer <token>. Also support manual token entry through the standard Authorize dialog.
+- For OIDC/OAuth2 providers, support the configured interactive authorization flow (authorization code with PKCE where appropriate), rather than collecting passwords in Swagger. For cookie authentication, use the real session and applicable CSRF protections. Unsupported interactive schemes must produce an explicit configuration error when interactive login is required.
+- Keep tokens in browser memory by default; do not persist passwords or tokens in local storage by default. Logout clears Swagger authentication state and invokes configured server logout/revocation when supported. Expired or invalid credentials must be handled without silent authentication bypass. Require HTTPS outside explicitly enabled local development.
+- The username/password form may require a bundled Swagger UI plugin or custom UI integration; the stock Authorize dialog alone does not satisfy this requirement. The framework ships the integration; application developers need not write frontend code.
+
+23.3. Protected operation indicators and privileges
+- Derive operation-level OpenAPI security requirements from the effective controller authorization policies and configured authentication provider. Every authenticated operation MUST display a lock icon, including every method of a multi-method handler and newly registered protected handlers. Public operations must not be shown as requiring authentication.
+- Generate matching components.securitySchemes definitions. Use an empty operation security array for explicitly public operations where needed to override global security. Never infer protection merely from a route name or HTTP verb.
+- Show the required built-in privileges, custom privileges and ALL/ANY matching mode in the operation details using generated metadata (for example, x-required-privileges and a rendered UI section). Do not misrepresent application RBAC privileges as OAuth scopes unless they really are configured OAuth scopes.
+- Support documented request headers such as X-View-Id for interactive testing. Allow developer declaration of policy-required headers in metadata; arbitrary ctx.header() calls cannot be automatically inferred reliably. Header values never grant authorization by themselves.
+- Swagger login state and lock icons are documentation/UI features only. Actual authentication and authorization remain enforced by the production router. A logged-in user without required privileges receives HTTP 403.
+
+23.4. Deployment and performance
+- Make documentation and UI independently configurable and disableable; default to disabled in production unless explicitly enabled. Support access protection for both the UI and OpenAPI document. Bundle compatible UI assets; no external CDN dependency required.
+- Generate and cache the validated OpenAPI document at startup. Documentation must not add per-request DI lookup, controller construction, provider selection, reflection or schema generation to business API requests. Do not expose credentials in the document, UI logs or generated examples.
+
+24. SWAGGER AND OPENAPI ACCEPTANCE CRITERIA
+
+AC-64: Generated OpenAPI validates against OpenAPI 3.1 and accurately reflects registered routes, methods, nested/generic DTOs, multipart groups, file responses and applicable RFC 9457 errors.
+AC-65: Browser tests verify a working username/password login form against the actual configured login API, automatic bearer token application, manual token entry, invalid login feedback and logout state clearing.
+AC-66: Every protected operation displays a lock icon; public operations do not display a required-authentication lock. Test controller-wide policies, multi-method handlers and newly added handlers without duplicate Swagger security annotations.
+AC-67: Required built-in/custom privileges and ALL/ANY mode match the static endpoint catalog and appear in operation details. Test X-View-Id input, unauthenticated 401 and authenticated-but-forbidden 403 using Swagger Try it out.
+AC-68: Test configured OIDC/OAuth2 or cookie authentication flows when supported; reject unsupported required interactive login configurations explicitly. Verify no password/token persistence by default and no secrets in generated documentation.
+AC-69: Verify configurable paths, production disablement, documentation access protection, startup document validation and cached document delivery. Instrument normal API requests to confirm no additional DI resolution, singleton construction, provider selection or schema generation.
+AC-70: All documentation and login examples compile or execute as appropriate. Sections 23-24 extend the previous requirements and supersede any earlier exclusion of automatic OpenAPI generation. All earlier applicable acceptance criteria remain mandatory.
+
+
+25. SWAGGER API GROUPING (OPENAPI TAGS) (MANDATORY)
+
+25.1. Controller-level grouping
+- Support an optional group string in the existing controller macro:
+
+    #[controller("/api/users", group = "System")]
+    pub struct UsersController {
+        service: Arc<UserService>,
+    }
+
+- All registered operations of the controller inherit its group by default, including every HTTP method of a multi-method handler.
+- Multiple controllers may declare the same group. Their operations must appear under the same Swagger UI group, without duplicate group headings.
+
+25.2. Handler-level override
+- Support an optional group string in the existing route macro:
+
+    #[route(path = "/export", methods = [GET], group = "Reporting")]
+    #[privileges(EXPORT)]
+    pub async fn export(
+        &self,
+        ctx: RequestContext<AppRequestData>,
+    ) -> Result<FileResponse, AppError> {
+        self.service.export().await
+    }
+
+- An explicit handler group replaces the inherited controller group for documentation purposes only.
+- Group precedence: explicit handler group, explicit controller group, then controller type name with the trailing Controller suffix removed. If removing the suffix would produce an empty name, retain the original type name.
+- Reject empty or whitespace-only explicit group names with actionable compile-time diagnostics. Group names are case-sensitive.
+
+25.3. Compile-time metadata and OpenAPI integration
+- Generate static group metadata during procedural macro expansion and expose the effective group through the endpoint metadata catalog. Resolve inheritance through generated code where controller and route macros expand separately.
+- At startup, map each registered operation's effective group to its OpenAPI tags array. Generate a deduplicated top-level tags catalog and cache the validated document as required by section 23.
+- Swagger UI must display operations under their effective groups. Do not require separate Swagger/OpenAPI annotations or runtime reflection.
+- Grouping is documentation-only: it must not change route paths, HTTP methods, authentication policies, lock indicators, privileges, DI lifecycle or handler behavior.
+- No group computation, schema generation, allocation or lookup for Swagger grouping on normal business requests. Preserve all existing singleton and performance invariants.
+
+26. SWAGGER GROUPING ACCEPTANCE CRITERIA
+
+AC-71: Two registered controllers declaring the same group appear under one Swagger UI heading, with every registered operation present and no duplicate group heading.
+AC-72: A handler-level group overrides its controller group; other handlers retain the controller group. Multi-method handlers use the same effective group for every operation.
+AC-73: Controllers without explicit groups use the documented default naming rule. Empty or whitespace-only explicit groups produce compile-time errors.
+AC-74: Generated OpenAPI operation tags and the deduplicated top-level tags catalog match the static endpoint metadata; unregistered controllers are not documented.
+AC-75: Group changes do not affect routing, authentication lock indicators, privilege enforcement or controller lifecycle. Instrument business requests to confirm no additional grouping-related runtime work.
+AC-76: Grouping examples compile, OpenAPI 3.1 validation succeeds, and browser tests verify the expected Swagger UI headings. All earlier applicable requirements and acceptance criteria remain mandatory.

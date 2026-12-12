@@ -1,0 +1,5 @@
+error: controller prefixes must be empty or start with `/`
+ --> tests/ui/controller_bad_prefix.rs:3:14
+  |
+3 | #[controller("api/{tenant}")]
+  |              ^^^^^^^^^^^^^^

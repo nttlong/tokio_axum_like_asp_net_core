@@ -1,0 +1,5 @@
+error: `#[auth_policy]` already makes the struct injectable and cannot be combined with `#[controller]`, `#[authorize]` or `#[injectable]`
+ --> tests/ui/auth_policy_on_controller.rs:4:1
+  |
+4 | #[controller("/x")]
+  | ^^^^^^^^^^^^^^^^^^^

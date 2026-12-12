@@ -1,0 +1,5 @@
+error: `#[routes]` goes on an inherent `impl Controller { ... }` block, not a trait impl
+  --> tests/ui/routes_on_trait_impl.rs:11:6
+   |
+11 | impl Listing for Items {
+   |      ^^^^^^^

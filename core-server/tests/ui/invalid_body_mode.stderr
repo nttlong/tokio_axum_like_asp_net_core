@@ -1,0 +1,5 @@
+error: `body` must be `buffered` or `stream`
+ --> tests/ui/invalid_body_mode.rs:8:56
+  |
+8 |     #[route(path = "/upload", methods = [POST], body = chunked)]
+  |                                                        ^^^^^^^

@@ -1,0 +1,5 @@
+error: route method parameters take no attributes; declare dependencies as controller fields
+ --> tests/ui/parameter_attribute.rs:9:26
+  |
+9 |     async fn list(&self, #[inject] count: u32) -> u32 {
+  |                          ^^^^^^^^^

@@ -1,0 +1,31 @@
+error: use `#[dto]`, `#[dto(input)]` or `#[dto(output)]`
+ --> tests/ui/dto_invalid.rs:4:7
+  |
+4 | #[dto(inputs)]
+  |       ^^^^^^
+
+error: `#[dto]` applies to structs and enums
+  --> tests/ui/dto_invalid.rs:10:1
+   |
+10 | / pub union B {
+11 | |     pub a: u32,
+12 | | }
+   | |_^
+
+error: remove `Serialize` from `#[derive(...)]`: `#[dto]` already generates the Serde implementations
+  --> tests/ui/dto_invalid.rs:15:17
+   |
+15 | #[derive(Debug, Serialize)]
+   |                 ^^^^^^^^^
+
+error: `#[dto]` applies to structs and enums
+  --> tests/ui/dto_invalid.rs:21:1
+   |
+21 | pub fn d() {}
+   | ^^^^^^^^^^^^^
+
+error: `#[dto]` sets `#[serde(crate = ...)]` itself; remove it
+  --> tests/ui/dto_invalid.rs:24:1
+   |
+24 | #[serde(crate = "serde")]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^

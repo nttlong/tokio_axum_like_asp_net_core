@@ -1,5 +1,5 @@
-error: `#[route]` handlers must be `async fn`
- --> tests/ui/not_async.rs:4:1
+error: `#[route]` methods must be `async fn`
+ --> tests/ui/not_async.rs:9:5
   |
-4 | fn list() -> Vec<i32> {
-  | ^^
+9 |     fn list(&self) -> Vec<i32> {
+  |     ^^

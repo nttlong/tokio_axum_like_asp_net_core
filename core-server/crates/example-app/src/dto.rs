@@ -1,64 +1,143 @@
-//! Request and response DTOs.
+use unvs::web::dto;
 
-use serde::{Deserialize, Serialize};
+#[dto(input)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloInput {
+    pub name: String,
+}
 
-/// Search input: `?name=...` for GET, `{"name": "..."}` for POST.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloOutput {
+    pub message: String,
+}
+
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlOutput {
+    pub url: String,
+}
+
+#[dto(input)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchUserInput {
-    /// Name to search for.
     pub name: String,
 }
 
-/// Search result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchUserOutput {
-    /// User id.
     pub id: i64,
-    /// User name.
     pub name: String,
 }
 
-/// A stored user.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
-    /// Id assigned by the store.
     pub id: i64,
-    /// Display name.
     pub name: String,
-    /// Unique e-mail address.
     pub email: String,
 }
 
-/// `POST /api/users` body.
-#[derive(Debug, Clone, Deserialize)]
+#[dto(input)]
+#[derive(Debug, Clone)]
 pub struct CreateUserInput {
-    /// Display name (required, at most 100 characters).
     pub name: String,
-    /// E-mail address (required, must contain `@`, unique).
     pub email: String,
 }
 
-/// `PUT /api/users/{id}` body: full replacement.
-#[derive(Debug, Clone, Deserialize)]
+#[dto(input)]
+#[derive(Debug, Clone)]
 pub struct UpdateUserInput {
-    /// New display name.
     pub name: String,
-    /// New e-mail address.
     pub email: String,
 }
 
-/// `PATCH /api/users/{id}` body: only the present fields change.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[dto(input)]
+#[derive(Debug, Clone, Default)]
 pub struct PatchUserInput {
-    /// New display name.
     pub name: Option<String>,
-    /// New e-mail address.
     pub email: Option<String>,
 }
 
-/// `GET /api/admin/stats` result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminStats {
-    /// Number of stored users.
     pub users: usize,
+}
+
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestInfo {
+    pub request_id: String,
+    pub method: String,
+    pub relative_url: String,
+    pub matched_route: Option<String>,
+    pub content_type: Option<String>,
+    pub body_bytes: usize,
+    pub client_ip: Option<String>,
+    pub audit: String,
+}
+
+#[dto]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateOrderInput {
+    pub customer: String,
+    pub items: Vec<OrderItem>,
+}
+
+#[dto]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderItem {
+    pub sku: String,
+    pub quantity: u32,
+}
+
+#[dto]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Order {
+    pub id: u64,
+    pub customer: String,
+    pub items: Vec<OrderItem>,
+    pub request_id: Option<String>,
+}
+
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateOrderOutput {
+    pub id: u64,
+    pub location: String,
+}
+
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadOutput {
+    pub name: String,
+    pub bytes: usize,
+    pub chunks: usize,
+}
+
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileList {
+    pub files: Vec<String>,
+}
+
+#[dto(input)]
+#[derive(Debug, Clone, Default)]
+pub struct DocumentMetadata {
+    pub title: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[dto(output)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentOutput {
+    pub name: String,
+    pub title: String,
+    pub size: u64,
+    pub content_type: String,
+    pub tenant: Option<String>,
+    pub uploaded_by: String,
 }

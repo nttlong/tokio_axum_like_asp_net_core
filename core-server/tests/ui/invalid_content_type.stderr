@@ -1,0 +1,5 @@
+error: `content_type` must be a media type such as `text/plain`
+ --> tests/ui/invalid_content_type.rs:8:62
+  |
+8 |     #[route(path = "/items", methods = [GET], content_type = "json")]
+  |                                                              ^^^^^^

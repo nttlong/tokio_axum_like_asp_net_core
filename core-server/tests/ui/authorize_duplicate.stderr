@@ -1,0 +1,5 @@
+error: policy `Bearer` is already declared on this controller
+  --> tests/ui/authorize_duplicate.rs:16:13
+   |
+16 | #[authorize(Bearer)]
+   |             ^^^^^^

@@ -1,0 +1,43 @@
+error[E0277]: `NotAPolicy` is not a security policy
+  --> tests/ui/authorize_not_a_policy.rs:17:13
+   |
+17 | #[authorize(NotAPolicy)]
+   |             ^^^^^^^^^^ not a security policy
+   |
+help: the trait `SecurityPolicy` is not implemented for `NotAPolicy`
+  --> tests/ui/authorize_not_a_policy.rs:14:1
+   |
+14 | struct NotAPolicy;
+   | ^^^^^^^^^^^^^^^^^
+   = note: mark the struct `#[auth_policy]` for authentication, or implement `unvs::web::security::SecurityPolicy` for a custom authorization policy
+help: the trait `SecurityPolicy` is implemented for `Bearer`
+  --> tests/ui/authorize_not_a_policy.rs:3:1
+   |
+ 3 | #[auth_policy]
+   | ^^^^^^^^^^^^^^
+   = note: this error originates in the attribute macro `auth_policy` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `NotAPolicy` is not a security policy
+  --> tests/ui/authorize_not_a_policy.rs:17:13
+   |
+17 | #[authorize(NotAPolicy)]
+   |             ^^^^^^^^^^ not a security policy
+   |
+help: the trait `SecurityPolicy` is not implemented for `NotAPolicy`
+  --> tests/ui/authorize_not_a_policy.rs:14:1
+   |
+14 | struct NotAPolicy;
+   | ^^^^^^^^^^^^^^^^^
+   = note: mark the struct `#[auth_policy]` for authentication, or implement `unvs::web::security::SecurityPolicy` for a custom authorization policy
+help: the trait `SecurityPolicy` is implemented for `Bearer`
+  --> tests/ui/authorize_not_a_policy.rs:3:1
+   |
+ 3 | #[auth_policy]
+   | ^^^^^^^^^^^^^^
+note: required by a bound in `PolicyBinding::of`
+  --> web/src/security/mod.rs
+   |
+   | impl PolicyBinding {
+   |     pub fn of<P: SecurityPolicy>() -> Self {
+   |                  ^^^^^^^^^^^^^^ required by this bound in `PolicyBinding::of`
+   = note: this error originates in the attribute macro `auth_policy` (in Nightly builds, run with -Z macro-backtrace for more info)

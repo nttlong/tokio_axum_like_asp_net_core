@@ -1,0 +1,7 @@
+error: `#[auth_policy]` applies to structs; register other types with a factory or an instance
+ --> tests/ui/auth_policy_enum.rs:4:1
+  |
+4 | / enum Bearer {
+5 | |     A,
+6 | | }
+  | |_^

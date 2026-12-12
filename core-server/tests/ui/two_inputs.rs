@@ -1,4 +1,4 @@
-use framework_core::prelude::*;
+use unvs::web::prelude::*;
 
 #[derive(serde::Deserialize)]
 pub struct A {
@@ -10,9 +10,15 @@ pub struct B {
     pub b: i32,
 }
 
-#[route(path = "/items", methods = [POST])]
-async fn create(a: A, b: B) -> i32 {
-    a.a + b.b
+#[controller("/api")]
+pub struct Items;
+
+#[routes]
+impl Items {
+    #[route(path = "/items", methods = [POST])]
+    async fn create(&self, a: A, b: B) -> i32 {
+        a.a + b.b
+    }
 }
 
 fn main() {}

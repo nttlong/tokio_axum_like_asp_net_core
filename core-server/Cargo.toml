@@ -1,31 +1,33 @@
-# The workspace root is also the `framework-core` package, so applications can depend on it
-# with `cargo add framework-core --path <this folder>`.
-
 [package]
-name = "framework-core"
-description = "ASP.NET Core-style developer experience on Axum + Tokio: #[route] handlers, DI, RFC 9457 errors"
+name = "unvs"
+description = "unvs: web framework (unvs::web) and dependency injection (unvs::di)"
 version.workspace = true
 edition.workspace = true
 exclude = ["prototype", "task", "crates/benchmarks/reports"]
 
 [dependencies]
+unvs_web = { version = "0.1.0", path = "web" }
+unvs_di = { version = "0.1.0", path = "di" }
+
+[dev-dependencies]
 axum = "0.8.9"
-framework-macros = { version = "0.1.0", path = "crates/framework-macros" }
+bytes = "1.12.2"
 http = "1.6.0"
-matchit = "0.8.4"
+http-body-util = "0.1.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["full"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
-
-[dev-dependencies]
+futures = "0.3.34"
+tracing-subscriber = "0.3.23"
 async-trait = "0.1.92"
+http-body = "1.0.1"
 trybuild = "1.0.127"
 
 [workspace]
 resolver = "3"
-members = [".", "crates/framework-macros", "crates/example-app", "crates/benchmarks"]
+members = [".", "web", "di", "macros", "crates/example-app", "crates/benchmarks", "web-example"]
 exclude = ["prototype"]
 
 [workspace.package]

@@ -1,0 +1,65 @@
+error: `required = false` contradicts `min_count = 1`
+  --> tests/ui/upload_invalid.rs:14:51
+   |
+14 |     #[upload(avatar(required = false, min_count = 1))]
+   |                                                   ^
+
+error: `max_count = 2` is smaller than the minimum of 3
+  --> tests/ui/upload_invalid.rs:20:46
+   |
+20 |     #[upload(docs(min_count = 3, max_count = 2))]
+   |                                              ^
+
+error: sizes are a byte count or a string such as "512KB", "5MB" or "1GB" (KB = 1024 bytes; KiB, MiB and GiB are accepted too)
+  --> tests/ui/upload_invalid.rs:26:30
+   |
+26 |     #[upload(docs(max_size = "5XB"))]
+   |                              ^^^^^
+
+error: `extensions` cannot be empty; omit it to accept any extension
+  --> tests/ui/upload_invalid.rs:32:19
+   |
+32 |     #[upload(docs(extensions = []))]
+   |                   ^^^^^^^^^^
+
+error: file group `data` has the same name as the JSON data part; rename it or set `data = "..."`
+  --> tests/ui/upload_invalid.rs:38:14
+   |
+38 |     #[upload(data(max_count = 1))]
+   |              ^^^^
+
+error: uploads need a method with a request body (POST, PUT or PATCH), not GET
+  --> tests/ui/upload_invalid.rs:44:5
+   |
+44 |     #[upload(docs(max_count = 1))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `#[upload(...)]` needs an `UploadRequest<T>` parameter on the method
+  --> tests/ui/upload_invalid.rs:50:5
+   |
+50 |     #[upload(docs(max_count = 1))]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: an `UploadRequest` parameter needs `#[upload(...)]` on the method to declare its file groups, e.g. `#[upload(avatar(required = true, max_size = "5MB"))]`
+  --> tests/ui/upload_invalid.rs:54:23
+   |
+54 |     async fn h(&self, input: UploadRequest) {
+   |                       ^^^^^
+
+error: file group `docs` is declared more than once
+  --> tests/ui/upload_invalid.rs:59:35
+   |
+59 |     #[upload(docs(max_count = 1), docs(max_count = 2))]
+   |                                   ^^^^
+
+error: `max_count` must be at least 1
+  --> tests/ui/upload_invalid.rs:65:31
+   |
+65 |     #[upload(docs(max_count = 0))]
+   |                               ^
+
+error: unknown upload group argument `colour`; expected `required`, `min_count`, `max_count`, `max_size`, `extensions` or `media_types`
+  --> tests/ui/upload_invalid.rs:71:19
+   |
+71 |     #[upload(docs(colour = "red"))]
+   |                   ^^^^^^

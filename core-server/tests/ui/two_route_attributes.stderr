@@ -1,0 +1,5 @@
+error: a method may carry only one `#[route]`; list several methods in `methods = [...]`
+ --> tests/ui/two_route_attributes.rs:9:5
+  |
+9 |     #[route(path = "/things", methods = [GET])]
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,8 @@
+error: `#[injectable]` applies to structs; register other types with a factory or an instance
+ --> tests/ui/injectable_enum.rs:4:1
+  |
+4 | / pub enum Mode {
+5 | |     Fast,
+6 | |     Slow,
+7 | | }
+  | |_^

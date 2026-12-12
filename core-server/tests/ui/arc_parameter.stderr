@@ -1,0 +1,5 @@
+error: parameter `clock` looks like a dependency; declare it as a field of the controller instead
+  --> tests/ui/arc_parameter.rs:11:33
+   |
+11 |     async fn list(&self, clock: Arc<Clock>) -> u64 {
+   |                                 ^^^^^^^^^^

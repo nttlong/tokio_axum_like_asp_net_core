@@ -1,5 +1,5 @@
-error: path parameter `{post_id}` has no matching function parameter named `post_id`
- --> tests/ui/missing_path_parameter.rs:3:16
+error: path parameter `{post_id}` has no matching method parameter named `post_id`
+ --> tests/ui/missing_path_parameter.rs:8:20
   |
-3 | #[route(path = "/users/{id}/posts/{post_id}", methods = [GET])]
-  |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+8 |     #[route(path = "/users/{id}/posts/{post_id}", methods = [GET])]
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,5 +1,5 @@
-error: unknown `route` argument `body`; expected `path`, `methods`, `inject` or `input`
- --> tests/ui/unknown_argument.rs:3:43
+error: unknown `route` argument `format`; expected `path`, `methods`, `input`, `body`, `status` or `content_type`
+ --> tests/ui/unknown_argument.rs:8:47
   |
-3 | #[route(path = "/items", methods = [GET], body = json)]
-  |                                           ^^^^
+8 |     #[route(path = "/items", methods = [GET], format = json)]
+  |                                               ^^^^^^

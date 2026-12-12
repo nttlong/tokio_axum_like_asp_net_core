@@ -2,5 +2,9 @@
 name = "erp"
 version = "0.1.0"
 edition = "2024"
+default-run = "erp"
 
 [dependencies]
+framework-core = { version = "0.1.0", path = "../core-server" }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio = { version = "1.54.2", features = ["full"] }

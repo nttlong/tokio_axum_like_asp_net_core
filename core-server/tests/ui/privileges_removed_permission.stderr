@@ -1,0 +1,5 @@
+error: `#[permission]` was replaced by `#[privileges(...)]`, e.g. `#[privileges(READ)]` or `#[privileges("users.export")]`
+  --> tests/ui/privileges_removed_permission.rs:21:5
+   |
+21 |     #[permission("users.read")]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^

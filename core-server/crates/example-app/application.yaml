@@ -1,0 +1,21 @@
+server:
+  host: "${HOST:-0.0.0.0}"
+  port: "${PORT:-8080}"
+
+files:
+  root: "${DATA_DIR:-./data}/files"
+
+auth:
+  tokens:
+    demo-writer-token:
+      subject: carol
+      roles: [admin]
+      tenant: acme
+      views: [finance]
+    demo-reader-token:
+      subject: dave
+      roles: [reader]
+      tenant: acme
+  roles:
+    admin: [users.read, users.create, documents.read, documents.create]
+    reader: [users.read, documents.read]

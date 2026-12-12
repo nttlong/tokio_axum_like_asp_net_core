@@ -1,0 +1,5 @@
+error: `#[privileges]`, `#[upload]` and route-level `#[authorize]` need a `#[route(...)]` on the same method
+  --> tests/ui/privileges_without_route.rs:25:5
+   |
+25 |     #[privileges(READ)]
+   |     ^^^^^^^^^^^^^^^^^^^

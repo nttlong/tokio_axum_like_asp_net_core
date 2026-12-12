@@ -1,0 +1,59 @@
+error: unknown built-in privilege `READS`; expected one of READ, CREATE, UPDATE, DELETE, EXECUTE, APPROVE, REJECT, IMPORT, EXPORT, PRINT, WRITE, or a custom privilege as a string literal
+  --> tests/ui/privileges_invalid.rs:21:18
+   |
+21 |     #[privileges(READS)]
+   |                  ^^^^^
+
+error: `READ` is listed more than once
+  --> tests/ui/privileges_invalid.rs:25:25
+   |
+25 |     #[privileges(READ | READ)]
+   |                         ^^^^
+
+error: `CREATE` overlaps with `WRITE`, which already means CREATE | UPDATE | DELETE
+  --> tests/ui/privileges_invalid.rs:29:26
+   |
+29 |     #[privileges(WRITE | CREATE)]
+   |                          ^^^^^^
+
+error: custom privilege names are non-empty and use visible ASCII without spaces, quotes or backslashes
+  --> tests/ui/privileges_invalid.rs:33:18
+   |
+33 |     #[privileges("restart server")]
+   |                  ^^^^^^^^^^^^^^^^
+
+error: an explicit privilege requirement cannot be empty
+  --> tests/ui/privileges_invalid.rs:37:18
+   |
+37 |     #[privileges(any = )]
+   |                  ^^^
+
+error: combine built-in privileges with `|` in one expression, e.g. `CREATE | UPDATE`
+  --> tests/ui/privileges_invalid.rs:41:24
+   |
+41 |     #[privileges(READ, UPDATE)]
+   |                        ^^^^^^
+
+error: unknown matching mode `most`; use `all = ...` or `any = ...`
+  --> tests/ui/privileges_invalid.rs:45:18
+   |
+45 |     #[privileges(most = READ)]
+   |                  ^^^^
+
+error: privilege "restart" is listed more than once
+  --> tests/ui/privileges_invalid.rs:49:29
+   |
+49 |     #[privileges("restart", "restart")]
+   |                             ^^^^^^^^^
+
+error: a route may carry only one `#[privileges(...)]`; combine flags with `|` and list custom privileges in the same attribute
+  --> tests/ui/privileges_invalid.rs:54:5
+   |
+54 |     #[privileges(UPDATE)]
+   |     ^^^^^^^^^^^^^^^^^^^^^
+
+error: unknown built-in privilege `read`; expected one of READ, CREATE, UPDATE, DELETE, EXECUTE, APPROVE, REJECT, IMPORT, EXPORT, PRINT, WRITE, or a custom privilege as a string literal
+  --> tests/ui/privileges_invalid.rs:58:18
+   |
+58 |     #[privileges(read)]
+   |                  ^^^^

@@ -1,5 +1,0 @@
-error: `UserService` is listed more than once in `inject`
- --> tests/ui/duplicate_inject.rs:5:66
-  |
-5 | #[route(path = "/items", methods = [GET], inject = [UserService, UserService])]
-  |                                                                  ^^^^^^^^^^^

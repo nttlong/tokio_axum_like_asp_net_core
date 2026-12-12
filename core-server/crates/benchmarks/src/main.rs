@@ -1,24 +1,11 @@
-//! Benchmark harness: raw Axum vs the framework (specification section 11).
-//!
-//! ```text
-//! cargo run -p benchmarks --release -- run [--runs 3] [--warmup 1] [--measure 3]
-//!     [--concurrency 1,100,1000,2000] [--modes direct,memory,tcp] [--out PATH]
-//! cargo run -p benchmarks --release -- serve raw|framework   # used internally for TCP runs
-//! ```
-//!
-//! Modes:
-//! - `direct`: the business function called directly (no HTTP);
-//! - `memory`: the router via `tower::ServiceExt::oneshot` (no sockets);
-//! - `tcp`: HTTP/1.1 keep-alive over loopback against a separate server process.
-//!
-//! Requests alternate between `GET ?name=Long` and `POST {"name":"Long"}`.
-
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use benchmarks::{
-    SearchUserInput, UserService, framework_router, framework_search, raw_router, raw_search,
+    SearchController, SearchUserInput, UserLookup, UserSearch, UserSearchBoxed, UserService,
+    framework_controller, framework_router, framework_server, raw_router, raw_search,
 };
 use hdrhistogram::Histogram;
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use std::fmt::Write as _;
 use std::hint::black_box;
 use std::sync::Arc;
@@ -28,6 +15,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tower::ServiceExt;
+
+mod security_report;
+
+#[global_allocator]
+static GLOBAL: &StatsAlloc<std::alloc::System> = &INSTRUMENTED_SYSTEM;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum App {
@@ -106,7 +98,6 @@ impl TaskStats {
         }
     }
 
-    /// Records one operation; returns `false` once the window has ended.
     fn record(&mut self, window: Window, start: Instant, success: bool) -> bool {
         let now = Instant::now();
         if start >= window.warm_end && now <= window.end {
@@ -186,18 +177,26 @@ async fn main() {
     match command.as_str() {
         "serve" => serve(positional.as_deref()).await,
         "run" => run(config).await,
+        "security" => security_report::run(config.runs, &config.out).await,
+        "micro" => {
+            let micro = micro_benchmarks(config.runs).await;
+            let mut out = String::new();
+            render_micro(&mut out, &micro);
+            print!("{out}");
+        }
         other => {
-            eprintln!("unknown command `{other}`; use `run` or `serve raw|framework`");
+            eprintln!(
+                "unknown command `{other}`; use `run`, `micro`, `security` or `serve raw|framework`"
+            );
             std::process::exit(2);
         }
     }
 }
 
-/// Child-process server for TCP runs: prints `PORT <n>` and serves until killed.
 async fn serve(app: Option<&str>) {
     let router = match app {
         Some("raw") => raw_router(),
-        Some("framework") => framework_router(),
+        Some("framework") => framework_router().await,
         _ => {
             eprintln!("usage: serve raw|framework");
             std::process::exit(2);
@@ -247,7 +246,6 @@ async fn run(config: Config) {
         }
         for &concurrency in &config.concurrency {
             for run in 1..=config.runs {
-                // Alternate the order per run to spread drift (thermal, background load) evenly.
                 let order = if run % 2 == 1 {
                     [App::Raw, App::Framework]
                 } else {
@@ -282,7 +280,8 @@ async fn run(config: Config) {
             let _ = child.kill().await;
         }
     }
-    let report = render_report(&config, &samples, started).await;
+    let micro = micro_benchmarks(config.runs).await;
+    let report = render_report(&config, &samples, &micro, started).await;
     if let Some(dir) = std::path::Path::new(&config.out).parent() {
         std::fs::create_dir_all(dir).expect("create report directory");
     }
@@ -308,16 +307,18 @@ async fn measure(
 
     let router = match app {
         App::Raw => raw_router(),
-        App::Framework => framework_router(),
+        App::Framework => framework_router().await,
     };
     let service = Arc::new(UserService);
+    let controller = framework_controller();
     let tasks: Vec<_> = (0..concurrency)
         .map(|task| {
             let router = router.clone();
             let service = Arc::clone(&service);
+            let controller = Arc::clone(&controller);
             tokio::spawn(async move {
                 match mode {
-                    Mode::Direct => direct_task(app, service, window).await,
+                    Mode::Direct => direct_task(app, service, controller, window).await,
                     Mode::Memory => memory_task(router, task, window).await,
                     Mode::Tcp => tcp_task(port.expect("tcp port"), task, window).await,
                 }
@@ -349,7 +350,6 @@ async fn measure(
     }
 }
 
-/// Average CPU (% of one core) and peak RSS (MiB) of `pid` during the measurement window.
 fn sample_process(pid: u32, window: Window) -> (f64, f64) {
     let pid = Pid::from_u32(pid);
     let kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
@@ -379,7 +379,12 @@ fn sample_process(pid: u32, window: Window) -> (f64, f64) {
     (cpu, rss_max as f64 / (1024.0 * 1024.0))
 }
 
-async fn direct_task(app: App, service: Arc<UserService>, window: Window) -> TaskStats {
+async fn direct_task(
+    app: App,
+    service: Arc<UserService>,
+    controller: Arc<SearchController>,
+    window: Window,
+) -> TaskStats {
     let mut stats = TaskStats::new();
     loop {
         let input = SearchUserInput {
@@ -388,13 +393,12 @@ async fn direct_task(app: App, service: Arc<UserService>, window: Window) -> Tas
         let start = Instant::now();
         let output = match app {
             App::Raw => raw_search(&service, input).await,
-            App::Framework => framework_search(input, Arc::clone(&service)).await,
+            App::Framework => controller.search(input).await,
         };
         black_box(output);
         if !stats.record(window, start, true) {
             return stats;
         }
-        // Let other tasks run, as a request would.
         tokio::task::yield_now().await;
     }
 }
@@ -436,7 +440,6 @@ async fn memory_task(router: axum::Router, task: usize, window: Window) -> TaskS
 const GET_REQUEST: &[u8] = b"GET /api/users/search?name=Long HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const POST_REQUEST: &[u8] = b"POST /api/users/search HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"name\":\"Long\"}";
 
-/// Reads one HTTP/1.1 response with `Content-Length`; returns the status code.
 async fn read_response(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> std::io::Result<u16> {
     let invalid = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_owned());
     loop {
@@ -523,8 +526,6 @@ async fn tcp_task(port: u16, task: usize, window: Window) -> TaskStats {
     }
 }
 
-// ---------- report ----------
-
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     match values.len() {
@@ -555,7 +556,12 @@ fn lock_versions() -> String {
     versions.join(", ")
 }
 
-async fn render_report(config: &Config, samples: &[Sample], started: SystemTime) -> String {
+async fn render_report(
+    config: &Config,
+    samples: &[Sample],
+    micro: &Micro,
+    started: SystemTime,
+) -> String {
     let system = System::new_all().ok();
     let cpu = system
         .as_ref()
@@ -626,6 +632,10 @@ async fn render_report(config: &Config, samples: &[Sample], started: SystemTime)
          CPU is the average over the measurement window in % of one logical core. Latency is measured per request by the client.\n"
     );
 
+    let _ = writeln!(
+        out,
+        "Baselines: raw Axum and this framework (startup DI, one controller instance per application). The request-scoped controller baseline of the superseded design is not included: that implementation was replaced and no longer exists in this workspace, so it cannot be measured with identical settings.\n"
+    );
     let _ = writeln!(out, "## Summary (median of runs)\n");
     let _ = writeln!(
         out,
@@ -666,6 +676,7 @@ async fn render_report(config: &Config, samples: &[Sample], started: SystemTime)
         "\nThroughput overhead = (raw − framework) / raw; positive means the framework is slower.\n"
     );
 
+    render_micro(&mut out, micro);
     let _ = writeln!(out, "## All runs\n");
     let _ = writeln!(
         out,
@@ -700,4 +711,367 @@ async fn render_report(config: &Config, samples: &[Sample], started: SystemTime)
         );
     }
     out
+}
+
+struct Micro {
+    allocations: Vec<AllocRow>,
+    dispatch: Vec<DispatchRow>,
+    startup: Vec<StartupRow>,
+    instrumentation: Instrumentation,
+}
+
+struct AllocRow {
+    mode: Mode,
+    app: App,
+    allocations: f64,
+    bytes: f64,
+}
+
+struct DispatchRow {
+    name: &'static str,
+    runs_ns: Vec<f64>,
+    allocations: f64,
+}
+
+struct StartupRow {
+    name: &'static str,
+    p50_us: f64,
+    p95_us: f64,
+    max_us: f64,
+    allocations: f64,
+}
+
+struct Instrumentation {
+    requests: u64,
+    constructions_before: u64,
+    constructions_after: u64,
+    resolutions_before: u64,
+    resolutions_after: u64,
+    config_reads_before: u64,
+    config_reads_after: u64,
+}
+
+const ALLOC_OPS: usize = 20_000;
+const DISPATCH_OPS: usize = 2_000_000;
+const STARTUP_BUILDS: usize = 300;
+
+fn input() -> SearchUserInput {
+    SearchUserInput {
+        name: "Long".to_owned(),
+    }
+}
+
+async fn allocations_per_op<F, Fut>(mut op: F) -> (f64, f64)
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    for i in 0..1_000 {
+        op(i).await;
+    }
+    let region = Region::new(GLOBAL);
+    for i in 0..ALLOC_OPS {
+        op(i).await;
+    }
+    let change = region.change();
+    (
+        change.allocations as f64 / ALLOC_OPS as f64,
+        change.bytes_allocated as f64 / ALLOC_OPS as f64,
+    )
+}
+
+async fn memory_request(router: &axum::Router, i: usize) {
+    let response = router
+        .clone()
+        .oneshot(request(i))
+        .await
+        .expect("infallible");
+    assert_eq!(response.status(), StatusCode::OK);
+    black_box(to_bytes(response.into_body(), 65536).await.expect("body"));
+}
+
+async fn measure_allocations() -> Vec<AllocRow> {
+    let service = Arc::new(UserService);
+    let controller = framework_controller();
+    let raw = raw_router();
+    let framework = framework_router().await;
+    let mut rows = Vec::new();
+    let (a, b) = allocations_per_op(|_| {
+        let service = Arc::clone(&service);
+        async move {
+            black_box(raw_search(&service, input()).await);
+        }
+    })
+    .await;
+    rows.push(AllocRow {
+        mode: Mode::Direct,
+        app: App::Raw,
+        allocations: a,
+        bytes: b,
+    });
+    let (a, b) = allocations_per_op(|_| {
+        let controller = Arc::clone(&controller);
+        async move {
+            black_box(controller.search(input()).await);
+        }
+    })
+    .await;
+    rows.push(AllocRow {
+        mode: Mode::Direct,
+        app: App::Framework,
+        allocations: a,
+        bytes: b,
+    });
+    let (a, b) = allocations_per_op(|i| {
+        let raw = raw.clone();
+        async move { memory_request(&raw, i).await }
+    })
+    .await;
+    rows.push(AllocRow {
+        mode: Mode::Memory,
+        app: App::Raw,
+        allocations: a,
+        bytes: b,
+    });
+    let (a, b) = allocations_per_op(|i| {
+        let framework = framework.clone();
+        async move { memory_request(&framework, i).await }
+    })
+    .await;
+    rows.push(AllocRow {
+        mode: Mode::Memory,
+        app: App::Framework,
+        allocations: a,
+        bytes: b,
+    });
+    rows
+}
+
+async fn time_dispatch<F, Fut>(mut op: F) -> (f64, f64)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    for _ in 0..10_000 {
+        op().await;
+    }
+    let region = Region::new(GLOBAL);
+    let start = Instant::now();
+    for _ in 0..DISPATCH_OPS {
+        op().await;
+    }
+    let elapsed = start.elapsed();
+    let allocations = region.change().allocations as f64 / DISPATCH_OPS as f64;
+    (elapsed.as_nanos() as f64 / DISPATCH_OPS as f64, allocations)
+}
+
+async fn measure_dispatch(runs: usize) -> Vec<DispatchRow> {
+    let concrete = Arc::new(UserService);
+    let as_async_trait: Arc<dyn UserSearch> = concrete.clone();
+    let as_boxed: Arc<dyn UserSearchBoxed> = concrete.clone();
+    let as_sync_dyn: Arc<dyn UserLookup> = concrete.clone();
+    let mut rows: Vec<DispatchRow> = [
+        "concrete async call (static dispatch)",
+        "dyn trait via async_trait (boxed future)",
+        "dyn trait with hand-written BoxFuture",
+        "concrete sync call",
+        "dyn trait sync call (vtable only)",
+    ]
+    .into_iter()
+    .map(|name| DispatchRow {
+        name,
+        runs_ns: Vec::new(),
+        allocations: 0.0,
+    })
+    .collect();
+    for _ in 0..runs {
+        let results = [
+            time_dispatch(|| async {
+                black_box(black_box(&concrete).search(input()).await);
+            })
+            .await,
+            time_dispatch(|| async {
+                black_box(black_box(&as_async_trait).search(input()).await);
+            })
+            .await,
+            time_dispatch(|| async {
+                black_box(black_box(&as_boxed).search_boxed(input()).await);
+            })
+            .await,
+            time_dispatch(|| async {
+                black_box(UserLookup::lookup(black_box(&*concrete), input()));
+            })
+            .await,
+            time_dispatch(|| async {
+                black_box(black_box(&as_sync_dyn).lookup(input()));
+            })
+            .await,
+        ];
+        for (row, (ns, allocations)) in rows.iter_mut().zip(results) {
+            row.runs_ns.push(ns);
+            row.allocations = allocations;
+        }
+    }
+    rows
+}
+
+async fn time_startup<F, Fut>(name: &'static str, mut build: F) -> StartupRow
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = axum::Router>,
+{
+    let mut micros = Vec::with_capacity(STARTUP_BUILDS);
+    let region = Region::new(GLOBAL);
+    for _ in 0..STARTUP_BUILDS {
+        let start = Instant::now();
+        let router = build().await;
+        micros.push(start.elapsed().as_nanos() as f64 / 1000.0);
+        drop(black_box(router));
+    }
+    let allocations = region.change().allocations as f64 / STARTUP_BUILDS as f64;
+    micros.sort_by(f64::total_cmp);
+    StartupRow {
+        name,
+        p50_us: micros[micros.len() / 2],
+        p95_us: micros[micros.len() * 95 / 100],
+        max_us: *micros.last().unwrap(),
+        allocations,
+    }
+}
+
+async fn measure_startup() -> Vec<StartupRow> {
+    vec![
+        time_startup("raw Axum router", || async { raw_router() }).await,
+        time_startup(
+            "framework: build_router() (DI graph + controllers)",
+            || async { framework_server().build_router().await.expect("build") },
+        )
+        .await,
+    ]
+}
+
+async fn measure_instrumentation() -> Instrumentation {
+    let app = framework_server().build().await.expect("build");
+    let router = app.router();
+    let before = app.graph().stats();
+    let reads = app.config().reads();
+    let requests = 10_000;
+    for i in 0..requests {
+        memory_request(&router, i).await;
+    }
+    let after = app.graph().stats();
+    let result = Instrumentation {
+        requests: requests as u64,
+        constructions_before: before.constructions,
+        constructions_after: after.constructions,
+        resolutions_before: before.resolutions,
+        resolutions_after: after.resolutions,
+        config_reads_before: reads,
+        config_reads_after: app.config().reads(),
+    };
+    let _ = app.shutdown().await;
+    result
+}
+
+async fn micro_benchmarks(runs: usize) -> Micro {
+    eprintln!("micro: allocations per operation");
+    let allocations = measure_allocations().await;
+    eprintln!("micro: dispatch");
+    let dispatch = measure_dispatch(runs).await;
+    eprintln!("micro: startup");
+    let startup = measure_startup().await;
+    eprintln!("micro: request-path instrumentation");
+    let instrumentation = measure_instrumentation().await;
+    Micro {
+        allocations,
+        dispatch,
+        startup,
+        instrumentation,
+    }
+}
+
+fn render_micro(out: &mut String, micro: &Micro) {
+    let _ = writeln!(
+        out,
+        "## Allocations per request (single task, {ALLOC_OPS} operations after 1000 warm-up)\n"
+    );
+    let _ = writeln!(
+        out,
+        "Counted with a global counting allocator (`stats_alloc`) in this process; includes the load generator's own request construction and body collection in `in-memory-router` mode, identically for both apps. Not measured for `tcp-http` (separate server process).\n"
+    );
+    let _ = writeln!(
+        out,
+        "| Mode | App | Allocations / request | Bytes / request |\n|---|---|---:|---:|"
+    );
+    for row in &micro.allocations {
+        let _ = writeln!(
+            out,
+            "| {} | {} | {:.2} | {:.0} |",
+            row.mode.name(),
+            row.app.name(),
+            row.allocations,
+            row.bytes
+        );
+    }
+    let _ = writeln!(
+        out,
+        "\n## Concrete vs trait-object dispatch ({DISPATCH_OPS} calls per run)\n"
+    );
+    let _ = writeln!(
+        out,
+        "Each call builds the same input DTO (one `String` allocation) and awaits the same business method on the current task. Lower is better.\n"
+    );
+    let _ = writeln!(
+        out,
+        "| Call | ns / call (median) | ns / call (all runs) | Allocations / call |\n|---|---:|---|---:|"
+    );
+    for row in &micro.dispatch {
+        let runs: Vec<String> = row.runs_ns.iter().map(|v| format!("{v:.1}")).collect();
+        let _ = writeln!(
+            out,
+            "| {} | {:.1} | {} | {:.2} |",
+            row.name,
+            median(row.runs_ns.clone()),
+            runs.join(", "),
+            row.allocations
+        );
+    }
+    let _ = writeln!(out, "\n## Startup ({STARTUP_BUILDS} builds each)\n");
+    let _ = writeln!(
+        out,
+        "| Build | p50 (us) | p95 (us) | max (us) | Allocations / build |\n|---|---:|---:|---:|---:|"
+    );
+    for row in &micro.startup {
+        let _ = writeln!(
+            out,
+            "| {} | {:.1} | {:.1} | {:.1} | {:.0} |",
+            row.name, row.p50_us, row.p95_us, row.max_us, row.allocations
+        );
+    }
+    let i = &micro.instrumentation;
+    let _ = writeln!(
+        out,
+        "\n## Request-path instrumentation ({} in-memory requests after startup)\n",
+        i.requests
+    );
+    let _ = writeln!(
+        out,
+        "| Counter | Before | After | Delta |\n|---|---:|---:|---:|"
+    );
+    for (name, before, after) in [
+        (
+            "DI singleton constructions",
+            i.constructions_before,
+            i.constructions_after,
+        ),
+        ("DI resolutions", i.resolutions_before, i.resolutions_after),
+        (
+            "Configuration reads",
+            i.config_reads_before,
+            i.config_reads_after,
+        ),
+    ] {
+        let _ = writeln!(out, "| {name} | {before} | {after} | {} |", after - before);
+    }
+    let _ = writeln!(out);
 }

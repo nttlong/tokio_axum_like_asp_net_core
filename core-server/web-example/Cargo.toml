@@ -1,0 +1,8 @@
+[package]
+name = "web-example"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+unvs = { path = ".." }
+tokio = { version = "1", features = ["full"] }

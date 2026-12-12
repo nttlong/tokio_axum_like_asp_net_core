@@ -1,6 +1,3 @@
-//! AC14: framework source contains no unsafe code, `Box::leak`, or thread-per-request
-//! machinery, and sample async handlers do no direct blocking I/O.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,15 +12,20 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn crate_sources(name: &str) -> Vec<(PathBuf, String)> {
-    // framework-core is the workspace root package; the other crates live under `crates/`.
+fn crate_root(name: &str) -> PathBuf {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = match name {
-        "framework-core" => workspace.join("src"),
-        other => workspace.join("crates").join(other).join("src"),
-    };
+    match name {
+        "unvs" => workspace.to_path_buf(),
+        "unvs_web" => workspace.join("web"),
+        "unvs_di" => workspace.join("di"),
+        "unvs_macros" => workspace.join("macros"),
+        other => workspace.join("crates").join(other),
+    }
+}
+
+fn crate_sources(name: &str) -> Vec<(PathBuf, String)> {
     let mut files = Vec::new();
-    rust_files(&root, &mut files);
+    rust_files(&crate_root(name).join("src"), &mut files);
     assert!(!files.is_empty(), "no sources found for {name}");
     files
         .into_iter()
@@ -41,33 +43,33 @@ fn code_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
         .filter(|(_, l)| !l.starts_with("//"))
 }
 
-fn assert_absent(crates: &[&str], needles: &[&str]) {
-    let mut violations = Vec::new();
-    for name in crates {
-        for (path, text) in crate_sources(name) {
-            for (line_no, line) in code_lines(&text) {
-                for needle in needles {
-                    if line.contains(needle) {
-                        violations.push(format!(
-                            "{}:{line_no}: `{needle}` in `{line}`",
-                            path.display()
-                        ));
-                    }
+fn violations(sources: &[(PathBuf, String)], needles: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (path, text) in sources {
+        for (line_no, line) in code_lines(text) {
+            for needle in needles {
+                if line.to_lowercase().contains(&needle.to_lowercase()) {
+                    found.push(format!(
+                        "{}:{line_no}: `{needle}` in `{line}`",
+                        path.display()
+                    ));
                 }
             }
         }
     }
-    assert!(
-        violations.is_empty(),
-        "policy violations:\n{}",
-        violations.join("\n")
-    );
+    found
+}
+
+fn assert_absent(crates: &[&str], needles: &[&str]) {
+    let sources: Vec<_> = crates.iter().flat_map(|c| crate_sources(c)).collect();
+    let found = violations(&sources, needles);
+    assert!(found.is_empty(), "policy violations:\n{}", found.join("\n"));
 }
 
 #[test]
 fn framework_has_no_unsafe_leaks_or_threads_per_request() {
     assert_absent(
-        &["framework-core", "framework-macros"],
+        &["unvs_web", "unvs_macros", "unvs_di"],
         &[
             "unsafe {",
             "unsafe fn",
@@ -76,14 +78,12 @@ fn framework_has_no_unsafe_leaks_or_threads_per_request() {
             "thread::spawn",
             "std::thread",
             "spawn_blocking",
+            "mem::forget",
+            "transmute",
         ],
     );
-    for name in ["framework-core", "framework-macros", "example-app"] {
-        let lib = crate_sources(name)
-            .into_iter()
-            .find(|(p, _)| p.ends_with("lib.rs"))
-            .unwrap()
-            .1;
+    for name in ["unvs_web", "unvs", "unvs_macros", "unvs_di", "example-app"] {
+        let lib = fs::read_to_string(crate_root(name).join("src").join("lib.rs")).unwrap();
         assert!(
             lib.contains("#![forbid(unsafe_code)]"),
             "{name} must forbid unsafe code"
@@ -92,9 +92,17 @@ fn framework_has_no_unsafe_leaks_or_threads_per_request() {
 }
 
 #[test]
-fn sample_handlers_do_no_blocking_io() {
-    assert_absent(
-        &["example-app"],
+fn sample_controllers_and_services_do_no_blocking_io() {
+    let sources: Vec<_> = crate_sources("example-app")
+        .into_iter()
+        .filter(|(p, _)| {
+            ["services.rs", "controllers.rs", "dto.rs", "lib.rs"]
+                .iter()
+                .any(|f| p.ends_with(f))
+        })
+        .collect();
+    let found = violations(
+        &sources,
         &[
             "unsafe {",
             "Box::leak",
@@ -103,6 +111,45 @@ fn sample_handlers_do_no_blocking_io() {
             "thread::sleep",
             "std::io::stdin",
             "reqwest::blocking",
+            "block_on",
         ],
     );
+    assert!(found.is_empty(), "policy violations:\n{}", found.join("\n"));
+}
+
+#[test]
+fn di_crate_is_independent_of_axum_and_http() {
+    assert_absent(
+        &["unvs_di"],
+        &[
+            "axum",
+            "http::",
+            "hyper",
+            "tower",
+            "RequestContext",
+            "thread_local",
+            "unvs_web",
+        ],
+    );
+    let manifest = fs::read_to_string(crate_root("unvs_di").join("Cargo.toml")).unwrap();
+    let dependencies = manifest
+        .split("[dependencies]")
+        .nth(1)
+        .unwrap()
+        .split("\n[")
+        .next()
+        .unwrap();
+    for forbidden in ["axum", "http", "hyper", "tower"] {
+        assert!(
+            !dependencies
+                .lines()
+                .any(|l| l.trim_start().starts_with(forbidden)),
+            "unvs_di depends on {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn request_context_does_not_use_thread_locals() {
+    assert_absent(&["unvs_web"], &["thread_local!", "LocalKey"]);
 }

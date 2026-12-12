@@ -1,0 +1,5 @@
+error: field `retries` cannot be injected: declare it as `Arc<T>` or `Arc<dyn Trait>`, or mark it `#[no_inject]` to initialize it with `Default::default()`; use a factory for other state
+ --> tests/ui/injectable_plain_field.rs:6:14
+  |
+6 |     retries: u32,
+  |              ^^^

@@ -23,21 +23,21 @@
         {
             "type": "lldb",
             "request": "launch",
-            "name": "Debug core-server example-app",
+            "name": "Debug unvs web-example",
             "cargo": {
                 "args": [
                     "build",
-                    "--bin=example-app",
-                    "--package=example-app",
+                    "--bin=web-example",
+                    "--package=web-example",
                     "--manifest-path=${workspaceFolder}/core-server/Cargo.toml"
                 ],
                 "filter": {
-                    "name": "example-app",
+                    "name": "web-example",
                     "kind": "bin"
                 }
             },
             "args": [],
-            "cwd": "${workspaceFolder}/core-server"
+            "cwd": "${workspaceFolder}/core-server/web-example"
         },
         {
             "type": "lldb",

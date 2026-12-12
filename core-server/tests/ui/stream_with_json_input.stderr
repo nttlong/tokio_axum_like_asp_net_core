@@ -1,0 +1,5 @@
+error: `body = stream` routes cannot read the JSON input DTO `input`; use `input = query` or read the body through the request context
+  --> tests/ui/stream_with_json_input.rs:13:56
+   |
+13 |     #[route(path = "/upload", methods = [POST], body = stream)]
+   |                                                        ^^^^^^

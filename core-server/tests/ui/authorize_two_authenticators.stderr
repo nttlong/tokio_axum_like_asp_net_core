@@ -1,0 +1,18 @@
+error[E0080]: evaluation panicked: `#[authorize]`: a controller may declare only one authentication policy
+  --> tests/ui/authorize_two_authenticators.rs:25:1
+   |
+25 | #[controller("/users")]
+   | ^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `unvs::unvs_web::security::__private::check_policies`
+  --> $RUST/core/src/panic.rs
+   |
+   |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the failure occurred here
+   |
+  ::: web/src/security/mod.rs
+   |
+   | /                     panic!(
+   | |                         "`#[authorize]`: a controller may declare only one authentication policy"
+   | |                     );
+   | |_____________________- in this macro invocation

@@ -1,0 +1,7 @@
+error: `#[authorize(...)]` protects either a whole `#[controller]` struct or a single route method inside its `#[routes]` impl
+  --> tests/ui/authorize_without_controller.rs:14:1
+   |
+14 | #[authorize(Bearer)]
+   | ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `authorize` (in Nightly builds, run with -Z macro-backtrace for more info)

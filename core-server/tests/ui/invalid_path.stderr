@@ -1,5 +1,5 @@
 error: route paths must start with `/`
- --> tests/ui/invalid_path.rs:3:16
+ --> tests/ui/invalid_path.rs:8:20
   |
-3 | #[route(path = "users/:id", methods = [GET])]
-  |                ^^^^^^^^^^^
+8 |     #[route(path = "users/{id}", methods = [GET])]
+  |                    ^^^^^^^^^^^^

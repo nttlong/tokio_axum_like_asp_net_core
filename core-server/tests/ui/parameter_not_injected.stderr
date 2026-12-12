@@ -1,5 +1,0 @@
-error: parameter `users` has type `Arc<UserService>`, but `UserService` is not listed in `inject = [...]`
- --> tests/ui/parameter_not_injected.rs:6:22
-  |
-6 | async fn list(users: Arc<UserService>) -> Vec<i32> {
-  |                      ^^^^^^^^^^^^^^^^

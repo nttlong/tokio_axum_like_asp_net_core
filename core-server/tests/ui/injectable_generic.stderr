@@ -1,0 +1,5 @@
+error: `#[injectable]` structs cannot be generic; register generic services with a factory
+ --> tests/ui/injectable_generic.rs:4:22
+  |
+4 | pub struct Repository<T: Send + Sync + 'static> {
+  |                      ^

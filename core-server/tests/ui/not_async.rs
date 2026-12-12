@@ -1,8 +1,14 @@
-use framework_core::prelude::*;
+use unvs::web::prelude::*;
 
-#[route(path = "/items", methods = [GET])]
-fn list() -> Vec<i32> {
-    Vec::new()
+#[controller("/api")]
+pub struct Items;
+
+#[routes]
+impl Items {
+    #[route(path = "/items", methods = [GET])]
+    fn list(&self) -> Vec<i32> {
+        Vec::new()
+    }
 }
 
 fn main() {}

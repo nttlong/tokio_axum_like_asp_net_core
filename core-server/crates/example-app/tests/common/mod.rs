@@ -1,4 +1,3 @@
-//! Shared test helpers: mock service, test router, request helpers, Problem Details assertions.
 #![allow(dead_code)]
 
 use axum::Router;
@@ -6,12 +5,13 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use example_app::dto::{SearchUserInput, SearchUserOutput};
 use example_app::services::IUserService;
-use framework_core::prelude::*;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
+use unvs::web::prelude::*;
+use unvs::web::{Application, Config};
 
-/// Test double for [`IUserService`]: id 100, echoes the name, counts calls.
 #[derive(Debug, Default)]
 pub struct MockUserService {
     calls: AtomicUsize,
@@ -38,22 +38,74 @@ impl IUserService for MockUserService {
     }
 }
 
-/// Production registrations with the trait-object service replaced by `mock`.
-pub fn test_injector(mock: Arc<MockUserService>) -> Injector {
-    let mut injector = example_app::production_injector();
-    injector.add_instance::<dyn IUserService>(mock);
-    injector
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let unique = format!(
+            "example-app-{label}-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).expect("temp dir");
+        Self(path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
-/// The production router pipeline with test dependencies; no listener.
-pub fn build_test_router() -> Router {
-    build_test_router_with_mock(Arc::new(MockUserService::new()))
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
-pub fn build_test_router_with_mock(mock: Arc<MockUserService>) -> Router {
-    example_app::build_server("127.0.0.1", 0, test_injector(mock))
-        .build_router()
-        .expect("router builds")
+pub fn test_config(dir: &TempDir) -> Config {
+    example_app::local_config(dir.path()).expect("test config parses")
+}
+
+pub fn test_server(dir: &TempDir) -> example_app::AppServer {
+    example_app::build_server("127.0.0.1", 0, test_config(dir))
+}
+
+pub struct TestApp {
+    pub app: Application,
+    pub router: Router,
+    pub dir: TempDir,
+}
+
+impl std::ops::Deref for TestApp {
+    type Target = Router;
+
+    fn deref(&self) -> &Router {
+        &self.router
+    }
+}
+
+pub async fn build_app(server: example_app::AppServer, dir: TempDir) -> TestApp {
+    let app = server.build().await.expect("application builds");
+    let router = app.router();
+    TestApp { app, router, dir }
+}
+
+pub async fn build_test_router() -> TestApp {
+    build_test_router_with_mock(Arc::new(MockUserService::new())).await
+}
+
+pub async fn build_test_router_with_mock(mock: Arc<MockUserService>) -> TestApp {
+    let dir = TempDir::new("router");
+    let mut server = test_server(&dir);
+    server.replace(move |b| {
+        b.instance::<dyn IUserService>(mock);
+    });
+    build_app(server, dir).await
 }
 
 pub struct TestResponse {
@@ -85,11 +137,7 @@ impl TestResponse {
 }
 
 pub async fn send(app: &Router, request: Request<Body>) -> TestResponse {
-    let response = app
-        .clone()
-        .oneshot(request)
-        .await
-        .expect("router is infallible");
+    let Ok(response) = app.clone().oneshot(request).await;
     let status = response.status();
     let headers = response.headers().clone();
     let body = to_bytes(response.into_body(), 1 << 20).await.expect("body");
@@ -117,7 +165,6 @@ pub fn json(method: Method, uri: &str, body: &str) -> Request<Body> {
         .unwrap()
 }
 
-/// Strings that must never appear in an error body.
 const SENSITIVE: &[&str] = &[
     "panicked",
     "backtrace",
@@ -130,13 +177,12 @@ const SENSITIVE: &[&str] = &[
     "secret",
     "hunter2",
     "example_app::",
-    "framework_core::",
+    "unvs::web::",
     "userservice",
     "i64",
     "no registration",
 ];
 
-/// Asserts an RFC 9457 response and returns its JSON.
 pub fn assert_problem(response: &TestResponse, status: StatusCode, problem_type: &str) -> Value {
     assert_eq!(response.status, status, "status; body: {}", response.text());
     assert_eq!(response.content_type(), "application/problem+json");
@@ -159,7 +205,6 @@ pub fn assert_problem(response: &TestResponse, status: StatusCode, problem_type:
         );
     }
 
-    // Required members of the framework schema, and status consistency.
     assert_eq!(value["type"], problem_type);
     assert_eq!(
         value["status"],
@@ -171,7 +216,7 @@ pub fn assert_problem(response: &TestResponse, status: StatusCode, problem_type:
     if problem_type == "about:blank" {
         assert_eq!(
             title,
-            status.canonical_reason().unwrap(),
+            ProblemDetails::from_status(status).title(),
             "about:blank title is the reason phrase"
         );
     }
@@ -186,7 +231,6 @@ pub fn assert_problem(response: &TestResponse, status: StatusCode, problem_type:
         assert!(detail.is_string());
     }
 
-    // Parses with the framework model; unknown members would be kept as extensions.
     let parsed: ProblemDetails =
         serde_json::from_value(value.clone()).expect("parses as ProblemDetails");
     assert_eq!(parsed.status(), status);
@@ -202,7 +246,6 @@ pub fn assert_problem(response: &TestResponse, status: StatusCode, problem_type:
     value
 }
 
-/// `about:blank`, an absolute `scheme:` URI, or a path reference.
 pub fn is_uri_reference(value: &str) -> bool {
     !value.is_empty()
         && !value.chars().any(|c| c.is_whitespace() || c.is_control())

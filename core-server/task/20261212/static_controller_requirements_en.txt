@@ -1,0 +1,104 @@
+STATIC CONTROLLER AND DEPENDENCY INJECTION REQUIREMENTS
+Rust Backend Framework — Axum + Tokio
+
+1. OBJECTIVE
+The framework MUST support struct-based controllers with application-singleton lifetime. Developers MUST declare dependencies once at the controller level, rather than repeating injection declarations on every handler. Controllers MUST be initialized once per application instance, not once per HTTP request.
+
+2. CONTROLLER DECLARATION
+The following is the required target developer API (illustrative until implemented):
+
+#[controller("/api/users")]
+pub struct UserController {
+    greet: Inject<GreetService>,
+    user: Inject<UserService>,
+    audit: Inject<AuditService>,
+    context: Inject<RequestContext>,
+}
+
+#[routes]
+impl UserController {
+    #[route(path = "/hello", methods = [GET, POST])]
+    pub async fn hello(&self, input: HelloInput)
+        -> Result<HelloOutput, AppError> {
+        Ok(HelloOutput {
+            message: self.greet.get()?.greet(&input.name),
+        })
+    }
+
+    #[route(path = "/search", methods = [GET, POST])]
+    pub async fn search(&self, input: SearchInput)
+        -> Result<SearchOutput, AppError> {
+        self.user.get()?.search(input).await
+    }
+
+    #[route(path = "/url", methods = [GET])]
+    pub async fn url(&self) -> Result<String, AppError> {
+        Ok(self.context.get()?.relative_url().to_string())
+    }
+}
+
+The procedural macros MUST generate route registration, dependency accessor initialization and Axum adapters while preserving directly callable business methods. GET MUST bind DTOs from query parameters; POST MUST bind DTOs from JSON by default. Route parameters MUST remain available. Duplicate method/path registrations MUST fail at startup.
+
+3. REGISTRATION
+
+let mut server = Server::new("0.0.0.0", 8080);
+server.injector().add_singleton::<GreetService>();
+server.injector().add_scoped::<UserService>();
+server.injector().add_transient::<AuditService>();
+server.add_controller::<UserController>();
+server.run().await?;
+
+RequestContext MUST be registered automatically. Lifecycle MUST be defined by service registration, not duplicated in controller field declarations. Inject<T> MUST support concrete services and trait objects, including Inject<dyn IUserService>.
+
+4. CONTROLLER LIFETIME
+Controllers MUST be initialized eagerly during application construction/startup and shared safely across requests. Each registered controller type MUST have one instance per application instance. The framework MUST NOT reconstruct controllers or their accessors per request. Controllers MUST be Send + Sync and support concurrent calls through &self. Request-specific mutable state MUST NOT be stored in controller fields. Application-owned state (e.g. Arc<Controller>) is preferred over process-global static variables; literal Rust static storage is not required. Independent applications and tests MUST NOT share controller instances implicitly. Application shutdown MUST release framework ownership.
+
+5. INJECT<T> ACCESSOR
+Inject<T> MUST be initialized once with the controller. get() MUST return Result<Arc<T>, ResolveError> (or an equivalent documented typed error API). Singleton resolution MUST return the same application instance. Scoped resolution MUST return the same instance within the current scope and distinct instances across scopes. Transient resolution MUST create a new instance on each successful resolution. Unused scoped/transient dependencies MUST NOT be constructed merely because a controller declares them. Changing a service registration lifetime MUST NOT require changing the controller field type. Singleton access SHOULD avoid repeated registry lookups. Trait-based injection, factory registration, instance registration, recursive dependency resolution, manual scopes, cycle detection and scope validation MUST be supported by the DI subsystem. Direct or indirect capture of scoped instances by singleton services MUST be rejected; retaining a scope-aware accessor is permitted, not retaining its resolved scoped instance. Transient dependencies of singletons MUST NOT bypass scope validation.
+
+6. REQUEST SCOPE AND CONTEXT
+The HTTP pipeline MUST establish an isolated scope for each request before dependency resolution. Tokio task-local scope or an equivalent task-safe mechanism MUST be used; OS thread-local storage is not acceptable. Scoped and transient services MUST be able to access RequestContext, including original relative URL (path and query), method, headers, route parameters, query parameters, authenticated identity and body where available. Buffered bodies MUST preserve original bytes, support repeated reads and enforce configurable size limits. Streaming bodies MUST NOT be automatically buffered in full. Missing scope MUST produce a typed error, not a panic. The framework MUST document that tokio::spawn does not automatically inherit task-local state and provide explicit scope propagation for supported child tasks. Detached tasks MUST NOT silently retain request scopes. Scope ownership MUST be released on completion, failure or cancellation; external Arc owners may extend actual object lifetime. Non-HTTP manual scopes MUST remain supported.
+
+7. ERROR RESPONSE STANDARD
+RFC 9457 (Problem Details for HTTP APIs) compliance is MANDATORY. All framework-generated HTTP errors that permit a response body MUST use Content-Type: application/problem+json. This includes routing, middleware, extractor, controller and DI failures. The framework MUST require type, title and status as its own additional consistency policy; status MUST match the HTTP status. Preserve required HTTP headers (e.g. Allow for 405 and WWW-Authenticate where required for 401). Do not expose stack traces or internal secrets. Do not wrap Problem Details in a custom envelope. Successful JSON responses MUST use application/json.
+
+Example: HTTP 500 Internal Server Error
+Content-Type: application/problem+json
+
+{"type":"about:blank","title":"Internal Server Error","status":500,"detail":"The request could not be completed."}
+
+8. TESTABILITY
+The macros MUST preserve original controller methods and provide a documented constructor or test builder for injecting real or mock dependencies. Unit tests MUST invoke controller methods without a TCP listener. Scoped accessor tests MUST support an explicitly established test scope with a mock RequestContext. Integration tests MUST execute the Axum Router in memory (e.g. tower::ServiceExt::oneshot). Server construction/build_router MUST be separate from listener startup. Tests MUST NOT depend on process-global mutable DI state.
+
+9. PERFORMANCE AND SAFETY
+No dedicated OS thread per request. No unsafe or Box::leak in framework code to bypass ownership restrictions. No global container lock on every resolution. No deep cloning of services. No per-request controller allocation or initialization. Benchmark against equivalent plain Axum and a per-request controller baseline using identical workloads, concurrency, release builds and hardware. Report throughput, p50/p95/p99 latency, peak RSS and allocations where measurable. No performance improvement is assumed; numerical thresholds require an agreed SLA and benchmark environment.
+
+10. ACCEPTANCE CRITERIA
+AC-01: The struct-based example compiles and runs with the documented API.
+AC-02: GET and POST /api/users/hello invoke the same business method with correctly bound DTOs.
+AC-03: Controller initialization counter equals one after 1,000 concurrent requests.
+AC-04: Controller identity remains unchanged across requests; two application instances have distinct controllers.
+AC-05: Singleton resolutions return identical Arc identity within one application.
+AC-06: Scoped resolutions return identical Arc identity within one scope and distinct identities across scopes.
+AC-07: Transient resolutions create distinct instances on each call (retain references during identity checks).
+AC-08: Unused scoped/transient services are not initialized by controller construction or unrelated handlers.
+AC-09: Changing registration lifetime requires no controller field changes.
+AC-10: Trait-based mock dependencies can replace real implementations.
+AC-11: Missing dependencies, circular graphs and invalid singleton-to-scoped capture produce explicit errors without deadlocks.
+AC-12: Access outside a required scope returns a typed error without panic.
+AC-13: At least 1,000 concurrent requests with unique URLs, IDs and payloads demonstrate zero cross-request context leakage.
+AC-14: Original relative URL remains intact under nested routing.
+AC-15: Buffered body can be read repeatedly without breaking DTO deserialization; oversized body returns 413.
+AC-16: Streaming endpoints do not automatically buffer the entire body.
+AC-17: Explicit child-task scope propagation works; unpropagated spawned tasks cannot access another request scope.
+AC-18: Scope ownership is released on success, failure and cancellation, verified using drop counters with no external owners.
+AC-19: Controller unit tests and HTTP integration tests pass without opening a TCP listener.
+AC-20: Applicable HTTP errors (including 400, 401, 403, 404, 405, 413, 415, 422 and 500) have RFC 9457 bodies, correct status and required headers; bodyless responses follow HTTP semantics.
+AC-21: Duplicate routes fail at startup with actionable diagnostics.
+AC-22: Manual non-HTTP scopes work independently of Axum.
+AC-23: Concurrent singleton initialization produces exactly one successful instance per application.
+AC-24: Benchmark report includes the metrics and baselines specified in section 9.
+AC-25: cargo test --workspace and cargo check --workspace pass; all documented examples compile.
+
+11. DEFINITION OF DONE
+Deliver source code, procedural macros, DI implementation, working examples, automated tests, API documentation and benchmark results. No placeholder implementations, TODO-only functionality or unimplemented!() in delivered features. All mandatory acceptance criteria MUST pass. This specification supplements the existing backend framework and RequestContext requirements; application-singleton controller lifetime supersedes any earlier per-request controller lifetime requirement. The API examples are implementation targets, not verified existing code.

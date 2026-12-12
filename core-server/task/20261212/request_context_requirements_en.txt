@@ -1,0 +1,141 @@
+REQUEST CONTEXT AND DEPENDENCY INJECTION REQUIREMENTS
+
+1. Objective
+The framework MUST provide a built-in request-scoped RequestContext allowing controllers, scoped services and transient services to access the current HTTP request without manually passing request information between layers. The implementation MUST follow Rust-native ownership, lifetime and concurrency principles rather than replicate ASP.NET Core internals.
+
+2. RequestContext Requirements
+2.1 Lifecycle
+- Automatically create a RequestContext for every incoming HTTP request.
+- Register it automatically as a built-in scoped service.
+- All services within the same request scope MUST receive the same instance; different requests MUST receive independent instances.
+- Scoped and transient services MUST support automatic injection of RequestContext.
+- Singleton services MUST NOT directly or indirectly capture RequestContext.
+- Release the framework's ownership when the request scope terminates. External Arc references may extend the object's lifetime and MUST NOT be retained across requests.
+
+2.2 Request Information
+RequestContext MUST expose request ID, HTTP method, original request URI, relative URL (path and query string), request path, matched route pattern, route parameters, query parameters, headers, request body, content type, content length when available, cookies, client IP when available, authenticated user and claims when available, request cancellation status, request start time, and custom request-scoped attributes.
+The original relative URL MUST remain accessible even when nested routers or middleware modify the internal routing URI. Metadata unavailable at initialization, such as authenticated identity, MUST be exposed when established by the appropriate middleware. Client IP forwarding headers MUST only be trusted from configured trusted proxies.
+
+2.3 Request Body Management
+- Support buffered and streaming request bodies.
+- Buffered bodies MUST be readable multiple times by different services without interfering with DTO deserialization.
+- Preserve original buffered request bytes.
+- Enforce configurable request body size limits.
+- MUST NOT automatically buffer streaming request bodies; streaming consumption semantics MUST be explicit.
+- Avoid unnecessary copying and allocation.
+- MUST NOT automatically log sensitive request data.
+
+3. Expected Usage
+3.1 Automatic Dependency Injection
+
+#[injectable]
+pub struct AuditService {
+    context: Arc<RequestContext>,
+}
+
+impl AuditService {
+    pub fn execute(&self) {
+        let method = self.context.method();
+        let url = self.context.relative_url();
+        let headers = self.context.headers();
+        let body = self.context.buffered_body();
+        // Business logic
+    }
+}
+
+3.2 Service Registration
+
+injector.add_scoped::<AuditService>();
+injector.add_transient::<UserService>();
+
+Developers MUST NOT register RequestContext manually.
+
+3.3 Controller Injection
+
+#[route(path = "/api/users/search", methods = [GET, POST])]
+pub async fn search(
+    input: SearchUserInput,
+    #[inject] service: Arc<UserService>,
+    #[inject] context: Arc<RequestContext>,
+) -> Result<SearchUserOutput, AppError> {
+    service.search(input).await
+}
+
+3.4 Example Request
+
+POST /api/users/search?page=1&size=20
+Content-Type: application/json
+X-Request-ID: REQ-001
+
+{"name":"John"}
+
+Expected context values:
+method       = POST
+path         = /api/users/search
+relative_url = /api/users/search?page=1&size=20
+query_string = page=1&size=20
+request_id   = REQ-001
+content_type = application/json
+body         = {"name":"John"}
+
+The API examples are proposed interfaces, not existing compiled implementations.
+
+4. Thread Safety and Performance
+- Support safe access across Tokio worker threads.
+- MUST NOT rely on OS thread-local storage for request isolation or create a dedicated OS thread per request.
+- Request metadata SHOULD be immutable after initialization; mutable attributes MUST be thread-safe.
+- MUST NOT use unsafe or Box::leak to bypass ownership or lifetime restrictions.
+- Access MUST NOT require locking the entire DI container.
+- MUST NOT leak request information between concurrent requests.
+
+5. Non-HTTP Execution
+The DI container MUST remain independent of Axum and HTTP transport. Support manual scopes for background jobs, scheduled tasks, Kafka consumers, message queue consumers and CLI applications. Resolving a service requiring RequestContext outside an HTTP scope MUST return an explicit dependency resolution error unless an application-provided or test context is registered.
+
+6. Error Response Standard
+RFC 9457 (Problem Details for HTTP APIs) compliance is MANDATORY for all framework-generated HTTP errors where a response body is permitted. Content-Type MUST be application/problem+json. This includes invalid bodies, size violations, unsupported content types, DI failures, context initialization failures, authentication, authorization, routing and middleware errors. Preserve required HTTP headers; do not expose internal details or stack traces. The status member MUST match the actual HTTP status when included. The framework requires type, title and status members as an additional consistency policy. Do not wrap Problem Details in a custom envelope.
+
+Example:
+HTTP/1.1 413 Content Too Large
+Content-Type: application/problem+json
+
+{
+    "type": "about:blank",
+    "title": "Content Too Large",
+    "status": 413,
+    "detail": "The request body exceeds the configured size limit.",
+    "instance": "/api/users/search"
+}
+
+7. Testing Requirements
+- Controllers and services MUST be independently testable without a TCP listener.
+- Developers MUST be able to construct and inject a test RequestContext.
+- HTTP integration tests MUST support Axum in-memory request execution.
+- Test concurrent request isolation.
+- Original business handlers MUST remain directly callable after procedural macro expansion.
+
+8. Acceptance Criteria
+AC-01: Scoped services automatically resolve RequestContext.
+AC-02: Transient services automatically resolve RequestContext.
+AC-03: All services within the same request receive the same context instance.
+AC-04: Different requests receive different context instances.
+AC-05: At least 1,000 concurrently executed test requests demonstrate no cross-request data leakage.
+AC-06: Services retrieve the original relative URL including query string, including under nested routing.
+AC-07: Services retrieve route parameters, query parameters, headers and buffered bodies.
+AC-08: Multiple services read the same buffered body without interfering with DTO deserialization.
+AC-09: Buffered bodies preserve original request bytes.
+AC-10: Requests exceeding configured body size limits return HTTP 413 with RFC 9457-compliant response.
+AC-11: Streaming endpoints do not automatically buffer the entire body.
+AC-12: Direct and indirect singleton dependencies on RequestContext are rejected by scope validation.
+AC-13: Framework releases ownership of request-scoped resources when the scope terminates.
+AC-14: Services are unit-tested with test RequestContext without an HTTP server.
+AC-15: HTTP integration tests execute without opening a TCP listener.
+AC-16: Missing contexts outside HTTP scopes produce explicit dependency resolution errors.
+AC-17: DI container operates independently of Axum.
+AC-18: All applicable HTTP error responses comply with RFC 9457, including media type, status consistency and required headers.
+AC-19: All documented working examples compile and execute successfully.
+AC-20: All automated tests pass using cargo test --workspace.
+
+9. Definition of Done
+All mandatory requirements and acceptance criteria MUST be satisfied. Deliver source code, automated tests, API documentation and working examples. No placeholder implementations, unfinished functionality or unimplemented!() statements are permitted in the delivered implementation.
+
+Reference: https://www.rfc-editor.org/rfc/rfc9457.html

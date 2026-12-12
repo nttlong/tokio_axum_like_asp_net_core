@@ -1,0 +1,8 @@
+error[E0308]: mismatched types
+ --> tests/ui/auth_policy_wrong_return.rs:3:1
+  |
+3 | #[auth_policy]
+  | ^^^^^^^^^^^^^^ expected `Result<AuthenticatedIdentity, AppError>`, found `Result<String, AppError>`
+  |
+  = note: expected enum `Result<AuthenticatedIdentity, AppError>`
+             found enum `Result<String, AppError>`

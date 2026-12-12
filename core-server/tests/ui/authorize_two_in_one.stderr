@@ -1,0 +1,5 @@
+error: list exactly one policy per `#[authorize(...)]`; repeat the attribute to add policies (they run top to bottom and all must pass)
+  --> tests/ui/authorize_two_in_one.rs:29:1
+   |
+29 | #[authorize(Bearer, Tenant)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

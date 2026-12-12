@@ -1,5 +1,0 @@
-error: `RoleService` is listed in `inject` but no parameter has type `Arc<RoleService>`
- --> tests/ui/inject_without_parameter.rs:6:66
-  |
-6 | #[route(path = "/items", methods = [GET], inject = [UserService, RoleService])]
-  |                                                                  ^^^^^^^^^^^

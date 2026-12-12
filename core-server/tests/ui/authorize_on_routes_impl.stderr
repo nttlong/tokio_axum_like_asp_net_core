@@ -1,0 +1,19 @@
+error: `#[authorize(...)]` protects either a whole `#[controller]` struct or a single route method inside its `#[routes]` impl
+  --> tests/ui/authorize_on_routes_impl.rs:14:1
+   |
+14 | #[authorize(Bearer)]
+   | ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `authorize` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Bearer: Controller` is not satisfied
+  --> tests/ui/authorize_on_routes_impl.rs:16:6
+   |
+16 | impl Bearer {
+   |      ^^^^^^ unsatisfied trait bound
+   |
+help: the trait `Controller` is not implemented for `Bearer`
+  --> tests/ui/authorize_on_routes_impl.rs:4:1
+   |
+ 4 | struct Bearer {
+   | ^^^^^^^^^^^^^

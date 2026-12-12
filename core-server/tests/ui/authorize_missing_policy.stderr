@@ -1,0 +1,5 @@
+error: `#[authorize]` needs a policy type, e.g. `#[authorize(BaseAuthController)]`
+  --> tests/ui/authorize_missing_policy.rs:15:1
+   |
+15 | #[authorize]
+   | ^^^^^^^^^^^^
