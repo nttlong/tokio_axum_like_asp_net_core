@@ -144,6 +144,13 @@ impl Database {
                 .iter()
                 .map(|c| definition(c, true))
                 .collect::<Result<Vec<_>>>()?;
+            for c in m.columns.iter().filter(|c| c.ty == DataType::Text) {
+                defs.push(format!(
+                    "{} TEXT{}",
+                    q.quote(&format!("__dx_norm_{}", c.name)),
+                    if c.nullable { "" } else { " NOT NULL" }
+                ));
+            }
             let pk = m.columns.iter().filter(|c| c.primary).collect::<Vec<_>>();
             if pk.len() > 1 {
                 if pk.iter().any(|c| c.generated) {
@@ -155,13 +162,6 @@ impl Database {
                         .map(|c| q.quote(c.name))
                         .collect::<Vec<_>>()
                         .join(", ")
-                ));
-            }
-            for c in m.columns.iter().filter(|c| c.ty == DataType::Text) {
-                defs.push(format!(
-                    "{} TEXT{}",
-                    q.quote(&format!("__dx_norm_{}", c.name)),
-                    if c.nullable { "" } else { " NOT NULL" }
                 ));
             }
             for c in m.columns.iter().filter(|c| c.unique && !c.primary) {

@@ -182,6 +182,9 @@ pub fn plan_in(
             .iter()
             .map(|c| definition(c, true))
             .collect::<Result<Vec<_>>>()?;
+        for c in meta.columns.iter().filter(|c| c.ty == DataType::Text) {
+            defs.push(normalized_definition(c, d));
+        }
         defs.push(format!(
             "PRIMARY KEY ({})",
             meta.columns
@@ -213,9 +216,6 @@ pub fn plan_in(
                 }
                 defs.push(clause);
             }
-        }
-        for c in meta.columns.iter().filter(|c| c.ty == DataType::Text) {
-            defs.push(normalized_definition(c, d));
         }
         statements.push(format!(
             "CREATE {}TABLE {} ({})",

@@ -203,8 +203,8 @@ fn mssql_real_database() {
     config.host(url.host_str().expect("MSSQL host missing"));
     config.port(url.port().unwrap_or(1433));
     config.authentication(MssqlAuth::sql_server(
-        url.username(),
-        url.password().unwrap_or(""),
+        url_decode(url.username()),
+        url_decode(url.password().unwrap_or("")),
     ));
     for (k, v) in url.query_pairs() {
         if k.eq_ignore_ascii_case("database") {
@@ -323,4 +323,23 @@ fn runtime_commands(d: Dialect) -> Vec<(Command, usize)> {
         ));
     }
     commands
+}
+
+fn url_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(hex) = text.get(i + 1..i + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("credentials must be UTF-8")
 }
