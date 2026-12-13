@@ -8,7 +8,7 @@ edition.workspace = true
 axum = "0.8.9"
 bytes = "1.12.2"
 form_urlencoded = "1.2.3"
-unvs_di = { version = "0.1.0", path = "../di" }
+unvs_commons = { version = "0.1.0", path = "../commons", default-features = false, features = ["config"] }
 unvs_macros = { version = "0.1.0", path = "../macros" }
 http = "1.6.0"
 http-body-util = "0.1.5"
@@ -22,3 +22,5 @@ tracing = "0.1.44"
 futures-util = "0.3.34"
 tokio-util = { version = "0.7.20", features = ["io"] }
 memchr = "2.8.4"
+[build]
+rustc-wrapper = "sccache"

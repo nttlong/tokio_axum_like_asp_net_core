@@ -1422,7 +1422,7 @@ pub trait ContextInitializer<T>: Send + Sync + 'static {
     fn initialize<'a>(
         &'a self,
         context: &'a RequestContext,
-    ) -> unvs_di::BoxFuture<'a, Result<T, AppError>>;
+    ) -> unvs_commons::BoxFuture<'a, Result<T, AppError>>;
 }
 
 pub(crate) fn with_current<R>(f: impl FnOnce(&RequestContextInner) -> R) -> Option<R> {

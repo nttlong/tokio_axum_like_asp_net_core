@@ -1,0 +1,10 @@
+[package]
+name = "di-example"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+unvs_commons = { version = "0.1.0", path = "../commons" }
+tokio = { version = "1.54.2", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10.0"

@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
-pub mod config;
+pub mod config {
+    pub use crate::tls::TlsSettings;
+    pub use unvs_commons::config::*;
+}
+mod tls;
 pub mod context;
 pub mod error;
 pub mod extract;
@@ -15,7 +19,7 @@ pub mod security;
 pub mod server;
 pub mod upload;
 
-pub use unvs_di as di;
+pub use unvs_commons::di;
 
 pub use config::{Config, ConfigError, ConfigLoader, Secret};
 pub use context::{

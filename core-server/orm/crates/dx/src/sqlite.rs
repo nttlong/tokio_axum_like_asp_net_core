@@ -202,6 +202,12 @@ impl Database {
                     q.quote(c.name),
                 ));
             }
+            statements.extend(crate::schema::plan_indexes(
+                m,
+                q,
+                &TenantContext::Global,
+                &[],
+            )?);
             return Ok(SyncPlan { statements });
         }
         let mut stmt = self
@@ -272,7 +278,41 @@ impl Database {
                 ));
             }
         }
+        statements.extend(crate::schema::plan_indexes(
+            m,
+            q,
+            &TenantContext::Global,
+            &self.live_indexes(m.table)?,
+        )?);
         Ok(SyncPlan { statements })
+    }
+    fn live_indexes(&self, table: &str) -> Result<Vec<crate::schema::LiveIndex>> {
+        let q = Dialect::Sqlite;
+        let mut list = self
+            .conn
+            .prepare(&format!("PRAGMA index_list({})", q.quote(table)))
+            .map_err(err)?;
+        let names = list
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)? != 0)))
+            .map_err(err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)?;
+        let mut flat = Vec::new();
+        for (name, unique) in names {
+            let mut info = self
+                .conn
+                .prepare(&format!("PRAGMA index_info({})", q.quote(&name)))
+                .map_err(err)?;
+            let columns = info
+                .query_map([], |r| r.get::<_, Option<String>>(2))
+                .map_err(err)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(err)?;
+            for column in columns.into_iter().flatten() {
+                flat.push((name.clone(), unique, column));
+            }
+        }
+        Ok(crate::schema::collect_indexes(flat))
     }
     pub fn sync<M: Model>(&mut self, mode: SyncMode) -> Result<SyncPlan> {
         if mode == SyncMode::Off {

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use unvs_di::{Container, ContainerBuilder, ContainerError};
+use unvs_commons::{Container, ContainerBuilder, ContainerError};
 
 trait Repository: Send + Sync {
     fn read(&self) -> &'static str;

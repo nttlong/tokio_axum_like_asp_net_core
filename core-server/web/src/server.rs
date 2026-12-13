@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tower::{Layer, Service};
-use unvs_di::{BoxError, BoxFuture, Deps, DiError, Graph, GraphBuilder, Injectable};
+use unvs_commons::{BoxError, BoxFuture, Deps, DiError, Graph, GraphBuilder, Injectable};
 
 pub const ENVIRONMENT_SETTING: &str = "server.environment";
 pub const ENVIRONMENT_VARIABLE: &str = "APP_ENV";

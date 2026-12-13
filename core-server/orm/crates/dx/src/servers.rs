@@ -228,7 +228,15 @@ impl Postgres {
             let has_rows = if live.is_empty() { false } else {
                 db.query(&Command::trusted_setup(format!("SELECT COUNT(*) AS count FROM {table}"), vec![]))?[0]["count"] != Value::I64(0)
             };
-            let plan = crate::schema::plan_in(&M::META, d, if live.is_empty() {None} else {Some(&live)}, has_rows, tenant)?;
+            let mut plan = crate::schema::plan_in(&M::META, d, if live.is_empty() {None} else {Some(&live)}, has_rows, tenant)?;
+            let live_indexes = if live.is_empty() { Vec::new() } else {
+                let rows = db.query(&Command::trusted_setup(
+                    "SELECT i.relname::text AS name,ix.indisunique AS is_unique,a.attname::text AS column_name FROM pg_index ix JOIN pg_class i ON i.oid=ix.indexrelid CROSS JOIN LATERAL unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum,ord) JOIN pg_attribute a ON a.attrelid=ix.indrelid AND a.attnum=k.attnum WHERE ix.indrelid=to_regclass($1) ORDER BY i.relname,k.ord".into(),
+                    vec![Value::Text(table.clone())],
+                ))?;
+                decode_indexes(&rows)?
+            };
+            plan.statements.extend(crate::schema::plan_indexes(&M::META, d, tenant, &live_indexes)?);
             for statement in &plan.statements { db.setup_batch(statement)?; }
             Ok(plan)
         })
@@ -486,7 +494,6 @@ impl Mssql {
         let table = tenant_table(d, M::META.table, tenant)?;
         let schema = schema_name(tenant, d)?.map(str::to_owned);
         self.transaction(|db| {
-            db.setup_batch("CREATE EXTENSION IF NOT EXISTS citext;")?;
             if let Some(schema) = &schema {
                 db.schema_lock(&format!("dx.schema.{schema}"))?;
                 db.setup_batch(&format!("IF SCHEMA_ID(N'{schema}') IS NULL EXEC(N'CREATE SCHEMA {}');", d.quote(schema)))?;
@@ -503,7 +510,19 @@ impl Mssql {
             let has_rows = if live.is_empty() { false } else {
                 db.query(&Command::trusted_setup(format!("SELECT COUNT_BIG(*) AS count FROM {table}"), vec![]))?[0]["count"] != Value::I64(0)
             };
-            let plan = crate::schema::plan_in(&M::META, d, if live.is_empty() {None} else {Some(&live)}, has_rows, tenant)?;
+            let mut plan = crate::schema::plan_in(&M::META, d, if live.is_empty() {None} else {Some(&live)}, has_rows, tenant)?;
+            let live_indexes = if live.is_empty() { Vec::new() } else {
+                let (indexes, index_columns, columns) = if M::META.table.starts_with('#') {
+                    ("tempdb.sys.indexes", "tempdb.sys.index_columns", "tempdb.sys.columns")
+                } else { ("sys.indexes", "sys.index_columns", "sys.columns") };
+                let object = if M::META.table.starts_with('#') { format!("tempdb..{}", M::META.table) } else { table.clone() };
+                let rows = db.query(&Command::trusted_setup(
+                    format!("SELECT i.name AS name,i.is_unique AS is_unique,c.name AS column_name FROM {indexes} i JOIN {index_columns} ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id JOIN {columns} c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE i.object_id=OBJECT_ID(@P1) AND ic.key_ordinal>0 ORDER BY i.name,ic.key_ordinal"),
+                    vec![Value::Text(object)],
+                ))?;
+                decode_indexes(&rows)?
+            };
+            plan.statements.extend(crate::schema::plan_indexes(&M::META, d, tenant, &live_indexes)?);
             for statement in &plan.statements { db.setup_batch(statement)?; }
             Ok(plan)
         })
@@ -602,4 +621,20 @@ fn decode_columns(rows: &[BTreeMap<String, Value>]) -> Result<Vec<crate::schema:
             Ok(crate::schema::LiveColumn { name, ty, nullable })
         })
         .collect()
+}
+fn decode_indexes(rows: &[BTreeMap<String, Value>]) -> Result<Vec<crate::schema::LiveIndex>> {
+    let text = |r: &BTreeMap<String, Value>, key: &str| match r.get(key) {
+        Some(Value::Text(s)) => Ok(s.clone()),
+        _ => Err(Error::Validation(format!("invalid index metadata {key}"))),
+    };
+    let mut flat = Vec::with_capacity(rows.len());
+    for r in rows {
+        let unique = match r.get("is_unique") {
+            Some(Value::Bool(v)) => *v,
+            Some(Value::I64(v)) => *v != 0,
+            _ => return Err(Error::Validation("invalid index metadata is_unique".into())),
+        };
+        flat.push((text(r, "name")?, unique, text(r, "column_name")?));
+    }
+    Ok(crate::schema::collect_indexes(flat))
 }

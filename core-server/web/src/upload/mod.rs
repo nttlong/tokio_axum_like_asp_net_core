@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
-use unvs_di::BoxFuture;
+use unvs_commons::BoxFuture;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploadGroup {

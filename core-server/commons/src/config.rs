@@ -4,6 +4,9 @@ use serde_yaml_ng::{Mapping, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::any::TypeId;
+use std::ops::Deref;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const REDACTED: &str = "***";
@@ -295,6 +298,7 @@ impl ConfigLoader {
             secret_values,
             sources,
             reads: AtomicU64::new(0),
+            value: Arc::new(()),
         })
     }
 }
@@ -573,17 +577,19 @@ impl Resolver<'_> {
     }
 }
 
-pub struct Config {
+pub struct Config<T = ()> {
     root: Value,
     secret_paths: BTreeSet<String>,
     secret_values: Vec<String>,
     sources: Vec<String>,
     reads: AtomicU64,
+    value: Arc<T>,
 }
 
-impl fmt::Debug for Config {
+impl<T> fmt::Debug for Config<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Config")
+            .field("type", &std::any::type_name::<T>())
             .field("sources", &self.sources)
             .field("secret_settings", &self.secret_paths.len())
             .finish_non_exhaustive()
@@ -604,6 +610,7 @@ impl Config {
             secret_values: Vec::new(),
             sources: Vec::new(),
             reads: AtomicU64::new(0),
+            value: Arc::new(()),
         }
     }
 
@@ -616,6 +623,46 @@ impl Config {
             .env_prefix(None)
             .yaml("inline", text)
             .load()
+    }
+
+    pub fn typed<T: DeserializeOwned>(self, path: &str) -> Result<Config<T>, ConfigError> {
+        let value = self.get::<T>(path)?;
+        Ok(Config {
+            root: self.root,
+            secret_paths: self.secret_paths,
+            secret_values: self.secret_values,
+            sources: self.sources,
+            reads: self.reads,
+            value: Arc::new(value),
+        })
+    }
+}
+
+impl<T: DeserializeOwned> Config<T> {
+    pub fn new(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Config::load(path)?.typed("")
+    }
+
+    pub fn section(path: impl AsRef<Path>, section: &str) -> Result<Self, ConfigError> {
+        Config::load(path)?.typed(section)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        Config::from_yaml(text)?.typed("")
+    }
+}
+
+impl<T> Deref for Config<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<C> Config<C> {
+    pub fn value(&self) -> &Arc<C> {
+        &self.value
     }
 
     pub fn sources(&self) -> &[String] {
@@ -688,45 +735,19 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct TlsSettings {
-    pub enabled: bool,
-    pub ca_file: Option<PathBuf>,
-    pub cert_file: Option<PathBuf>,
-    pub key_file: Option<PathBuf>,
-    pub server_name: Option<String>,
-    pub insecure_skip_verify: bool,
-}
+impl crate::di::GraphBuilder {
+    pub fn use_config<T: Send + Sync + 'static>(&mut self, config: Config<T>) -> &mut Self {
+        if TypeId::of::<T>() != TypeId::of::<()>() {
+            self.instance(Arc::clone(&config.value));
+        }
+        self.instance(Arc::new(config))
+    }
 
-impl TlsSettings {
-    pub fn validate(&self, path: &str) -> Result<(), ConfigError> {
-        if !self.enabled {
-            return Ok(());
-        }
-        if self.cert_file.is_some() != self.key_file.is_some() {
-            return Err(ConfigError::Invalid {
-                path: path.to_owned(),
-                message: "`cert_file` and `key_file` must be set together".to_owned(),
-            });
-        }
-        for (name, file) in [
-            ("ca_file", &self.ca_file),
-            ("cert_file", &self.cert_file),
-            ("key_file", &self.key_file),
-        ] {
-            if let Some(file) = file
-                && !file.is_file()
-            {
-                return Err(ConfigError::Invalid {
-                    path: format!("{path}.{name}"),
-                    message: format!("file `{}` does not exist", file.display()),
-                });
-            }
-        }
-        if self.insecure_skip_verify {
-            tracing::warn!(setting = path, "TLS certificate verification is disabled");
-        }
-        Ok(())
+    pub fn config_section<T>(&mut self, path: &str) -> &mut Self
+    where
+        T: DeserializeOwned + Send + Sync + 'static,
+    {
+        let path = path.to_string();
+        self.factory::<T, (Arc<Config>,), ConfigError>(move |(config,)| config.get::<T>(&path))
     }
 }

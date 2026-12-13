@@ -9,7 +9,7 @@ use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
-use unvs_di::{BoxFuture, DiError, Graph};
+use unvs_commons::{BoxFuture, DiError, Graph};
 
 pub const BEARER_REALM: &str = "api";
 pub const MAX_TOKEN_LENGTH: usize = 8192;

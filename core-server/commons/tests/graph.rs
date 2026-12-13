@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use unvs_di::{
+use unvs_commons::{
     BoxError, DiError, Factory, GraphBuilder, HookPhase, Injectable, bind, injectable, provide,
 };
 
@@ -11,7 +11,7 @@ pub trait Database: Send + Sync {
     fn name(&self) -> String;
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct SqliteDatabase;
 
 impl Database for SqliteDatabase {
@@ -20,47 +20,47 @@ impl Database for SqliteDatabase {
     }
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct UserRepository {
     database: Arc<dyn Database>,
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct UserService {
     repository: Arc<UserRepository>,
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct Unit;
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct WithDefaults {
     unit: Arc<Unit>,
     #[no_inject]
     hits: AtomicUsize,
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct Tuple(Arc<Unit>, #[no_inject] u8);
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct CycleA {
     b: Arc<CycleB>,
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct CycleB {
     a: Arc<CycleA>,
 }
 
 pub struct NotRegistered;
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct NeedsMissing {
     missing: Arc<NotRegistered>,
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct DependsOnNeedsMissing {
     inner: Arc<NeedsMissing>,
 }
@@ -259,17 +259,17 @@ impl Journal {
     }
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct Pool {
     journal: Arc<Journal>,
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct Broker {
     pool: Arc<Pool>,
 }
 
-#[injectable(crate = unvs_di)]
+#[injectable(crate = unvs_commons)]
 pub struct Worker {
     broker: Arc<Broker>,
 }

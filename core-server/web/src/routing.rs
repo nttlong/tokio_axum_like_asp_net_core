@@ -146,7 +146,7 @@ pub fn join_path(prefix: &str, path: &str) -> String {
     }
 }
 
-pub trait Controller: unvs_di::Injectable {
+pub trait Controller: unvs_commons::Injectable {
     const NAME: &'static str;
     const PREFIX: &'static str;
     const RESOURCE: &'static str;

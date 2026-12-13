@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-
-extern crate self as unvs_di;
 
 pub use unvs_macros::injectable;
 
@@ -1024,3 +1021,5 @@ macro_rules! bind {
         );
     }};
 }
+
+pub use crate::{bind, provide};

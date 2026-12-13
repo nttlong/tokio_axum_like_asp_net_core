@@ -6,6 +6,89 @@ pub struct LiveColumn {
     pub ty: DataType,
     pub nullable: bool,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveIndex {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+}
+pub fn collect_indexes(rows: impl IntoIterator<Item = (String, bool, String)>) -> Vec<LiveIndex> {
+    let mut out: Vec<LiveIndex> = Vec::new();
+    for (name, unique, column) in rows {
+        match out.iter_mut().find(|i| i.name == name) {
+            Some(index) => index.columns.push(column),
+            None => out.push(LiveIndex {
+                name,
+                columns: vec![column],
+                unique,
+            }),
+        }
+    }
+    out
+}
+pub fn plan_indexes(
+    meta: &ModelMeta,
+    d: Dialect,
+    tenant: &TenantContext,
+    live: &[LiveIndex],
+) -> Result<Vec<String>> {
+    let table = tenant_table(d, meta.table, tenant)?;
+    let mut statements = Vec::new();
+    for index in meta.indexes {
+        for column in index.columns {
+            if meta.column(column).is_none() {
+                return Err(Error::Migration(format!(
+                    "index {} references unknown column {column}",
+                    index.name
+                )));
+            }
+        }
+        if let Some(found) = live.iter().find(|l| l.name.eq_ignore_ascii_case(index.name)) {
+            let same_columns = found.columns.len() == index.columns.len()
+                && found
+                    .columns
+                    .iter()
+                    .zip(index.columns)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b));
+            if !same_columns || found.unique != index.unique {
+                return Err(Error::Migration(format!(
+                    "index {} exists with a different definition ({}{}); rename the index to change it",
+                    index.name,
+                    if found.unique { "unique " } else { "" },
+                    found.columns.join(", ")
+                )));
+            }
+            continue;
+        }
+        let columns = index
+            .columns
+            .iter()
+            .map(|c| d.quote(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut statement = format!(
+            "CREATE {}INDEX {} ON {} ({})",
+            if index.unique { "UNIQUE " } else { "" },
+            d.quote(index.name),
+            table,
+            columns
+        );
+        if index.unique && d == Dialect::Mssql {
+            let nullable = index
+                .columns
+                .iter()
+                .filter(|c| meta.column(c).is_some_and(|col| col.nullable))
+                .map(|c| format!("{} IS NOT NULL", d.quote(c)))
+                .collect::<Vec<_>>();
+            if !nullable.is_empty() {
+                statement.push_str(" WHERE ");
+                statement.push_str(&nullable.join(" AND "));
+            }
+        }
+        statements.push(statement);
+    }
+    Ok(statements)
+}
 #[derive(Debug)]
 pub struct Plan {
     pub statements: Vec<String>,
@@ -251,6 +334,7 @@ mod tests {
             name: "Sample",
             table: "samples",
             columns: &COLS,
+            indexes: &[],
         };
         let plan = plan(&META, Dialect::Postgres, None, false).unwrap();
         let ddl = &plan.statements[0];

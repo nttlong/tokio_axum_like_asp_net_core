@@ -17,7 +17,7 @@ fn crate_root(name: &str) -> PathBuf {
     match name {
         "unvs" => workspace.to_path_buf(),
         "unvs_web" => workspace.join("web"),
-        "unvs_di" => workspace.join("di"),
+        "unvs_commons" => workspace.join("commons"),
         "unvs_macros" => workspace.join("macros"),
         other => workspace.join("crates").join(other),
     }
@@ -69,7 +69,7 @@ fn assert_absent(crates: &[&str], needles: &[&str]) {
 #[test]
 fn framework_has_no_unsafe_leaks_or_threads_per_request() {
     assert_absent(
-        &["unvs_web", "unvs_macros", "unvs_di"],
+        &["unvs_web", "unvs_macros", "unvs_commons"],
         &[
             "unsafe {",
             "unsafe fn",
@@ -82,7 +82,7 @@ fn framework_has_no_unsafe_leaks_or_threads_per_request() {
             "transmute",
         ],
     );
-    for name in ["unvs_web", "unvs", "unvs_macros", "unvs_di", "example-app"] {
+    for name in ["unvs_web", "unvs", "unvs_macros", "unvs_commons", "example-app"] {
         let lib = fs::read_to_string(crate_root(name).join("src").join("lib.rs")).unwrap();
         assert!(
             lib.contains("#![forbid(unsafe_code)]"),
@@ -118,9 +118,9 @@ fn sample_controllers_and_services_do_no_blocking_io() {
 }
 
 #[test]
-fn di_crate_is_independent_of_axum_and_http() {
+fn commons_crate_is_independent_of_axum_and_http() {
     assert_absent(
-        &["unvs_di"],
+        &["unvs_commons"],
         &[
             "axum",
             "http::",
@@ -131,7 +131,7 @@ fn di_crate_is_independent_of_axum_and_http() {
             "unvs_web",
         ],
     );
-    let manifest = fs::read_to_string(crate_root("unvs_di").join("Cargo.toml")).unwrap();
+    let manifest = fs::read_to_string(crate_root("unvs_commons").join("Cargo.toml")).unwrap();
     let dependencies = manifest
         .split("[dependencies]")
         .nth(1)
@@ -144,7 +144,7 @@ fn di_crate_is_independent_of_axum_and_http() {
             !dependencies
                 .lines()
                 .any(|l| l.trim_start().starts_with(forbidden)),
-            "unvs_di depends on {forbidden}"
+            "unvs_commons depends on {forbidden}"
         );
     }
 }

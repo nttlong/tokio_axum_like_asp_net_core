@@ -184,11 +184,26 @@ pub struct Column {
     pub index: bool,
     pub fk: Option<ForeignKey>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexDef {
+    pub name: &'static str,
+    pub columns: &'static [&'static str],
+    pub unique: bool,
+}
 #[derive(Debug)]
 pub struct ModelMeta {
     pub name: &'static str,
     pub table: &'static str,
     pub columns: &'static [Column],
+    pub indexes: &'static [IndexDef],
+}
+impl ModelMeta {
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+    pub fn primary_key(&self) -> Vec<&'static str> {
+        self.columns.iter().filter(|c| c.primary).map(|c| c.name).collect()
+    }
 }
 pub trait Model {
     const META: ModelMeta;

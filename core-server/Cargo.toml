@@ -1,13 +1,13 @@
 [package]
 name = "unvs"
-description = "unvs: web framework (unvs::web) and dependency injection (unvs::di)"
+description = "unvs: web framework (unvs::web) and shared commons (unvs::commons: DI, config, cache, message bus)"
 version.workspace = true
 edition.workspace = true
 exclude = ["prototype", "task", "crates/benchmarks/reports", "orm"]
 
 [dependencies]
 unvs_web = { version = "0.1.0", path = "web" }
-unvs_di = { version = "0.1.0", path = "di" }
+unvs_commons = { version = "0.1.0", path = "commons" }
 
 [dev-dependencies]
 axum = "0.8.9"
@@ -30,7 +30,7 @@ resolver = "3"
 members = [
     ".",
     "web",
-    "di",
+    "commons",
     "macros",
     "crates/example-app",
     "crates/benchmarks",
@@ -38,7 +38,7 @@ members = [
     "orm/crates/dx-core",
     "orm/crates/dx-compiler",
     "orm/crates/dx-macros",
-    "orm/crates/dx",
+    "orm/crates/dx", "di-example", "models",
 ]
 exclude = ["prototype"]
 

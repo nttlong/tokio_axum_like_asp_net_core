@@ -25,8 +25,66 @@ fn validate_fk_action(val: &str, span: proc_macro2::Span) -> syn::Result<String>
     }
 }
 
+struct IndexOption {
+    name: Option<LitStr>,
+    columns: Vec<Ident>,
+    unique: bool,
+    span: proc_macro2::Span,
+}
+
+fn parse_index(m: &syn::meta::ParseNestedMeta, unique: bool) -> syn::Result<IndexOption> {
+    let mut index = IndexOption {
+        name: None,
+        columns: Vec::new(),
+        unique,
+        span: m.path.get_ident().map_or_else(proc_macro2::Span::call_site, Ident::span),
+    };
+    m.parse_nested_meta(|im| {
+        if im.path.is_ident("columns") {
+            im.parse_nested_meta(|cm| {
+                let ident = cm
+                    .path
+                    .get_ident()
+                    .ok_or_else(|| cm.error("expected a field name"))?;
+                index.columns.push(ident.clone());
+                Ok(())
+            })
+        } else if im.path.is_ident("name") {
+            index.name = Some(im.value()?.parse::<LitStr>()?);
+            Ok(())
+        } else if im.path.is_ident("unique") {
+            index.unique = true;
+            Ok(())
+        } else {
+            Err(im.error("expected columns(...), name = \"...\" or unique"))
+        }
+    })?;
+    if index.columns.is_empty() {
+        return Err(m.error("index requires columns(field, ...)"));
+    }
+    Ok(index)
+}
+
+fn index_name(prefix: &str, table: &str, columns: &[String]) -> String {
+    let full = format!("{prefix}_{}_{}", table.trim_start_matches('#'), columns.join("_"));
+    if full.len() <= 63 {
+        return full;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in full.bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let mut cut = 54;
+    while !full.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}_{hash:08x}", &full[..cut])
+}
+
 #[derive(Default)]
 struct Options {
+    indexes: Vec<IndexOption>,
     column: Option<String>,
     table: Option<String>,
     primary: bool,
@@ -57,9 +115,17 @@ fn options(attrs: &[syn::Attribute]) -> syn::Result<Options> {
             } else if m.path.is_ident("length") {
                 o.length = Some(m.value()?.parse::<syn::LitInt>()?.base10_parse()?);
             } else if m.path.is_ident("unique") {
-                o.unique = true;
+                if m.input.peek(syn::token::Paren) {
+                    o.indexes.push(parse_index(&m, true)?);
+                } else {
+                    o.unique = true;
+                }
             } else if m.path.is_ident("index") {
-                o.index = true;
+                if m.input.peek(syn::token::Paren) {
+                    o.indexes.push(parse_index(&m, false)?);
+                } else {
+                    o.index = true;
+                }
             } else if m.path.is_ident("fk") {
                 let mut fk = FkOption::default();
                 m.parse_nested_meta(|fm| {
@@ -168,15 +234,23 @@ fn derive_model(d: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut row_dec = Vec::new();
     let mut col_fields = Vec::new();
     let mut col_inits = Vec::new();
+    let mut field_columns = std::collections::BTreeMap::new();
     for (i, f) in fields.iter().enumerate() {
         let id = f.ident.as_ref().unwrap();
         let field = id.to_string();
         let o = options(&f.attrs)?;
+        if let Some(index) = o.indexes.first() {
+            return Err(syn::Error::new(
+                index.span,
+                "multi-column index(...)/unique(...) belongs on the struct; on a field use plain `index` or `unique`",
+            ));
+        }
         let col = o.column.clone().unwrap_or_else(|| field.clone());
         if col.is_empty() || col.starts_with("__dx_") || !names.insert(col.clone()) {
             return Err(syn::Error::new_spanned(f, "empty or duplicate column"));
         }
         let (ty, nullable) = type_info(&f.ty)?;
+        field_columns.insert(field.clone(), col.clone());
         if o.primary {
             primary += 1;
             if nullable {
@@ -248,11 +322,50 @@ fn derive_model(d: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             "duplicate tenant/version field",
         ));
     }
+    let mut index_names = std::collections::BTreeSet::new();
+    let mut index_shapes = std::collections::BTreeSet::new();
+    let mut index_defs = Vec::new();
+    for index in &o.indexes {
+        let mut columns = Vec::new();
+        for ident in &index.columns {
+            let column = field_columns.get(&ident.to_string()).ok_or_else(|| {
+                syn::Error::new(ident.span(), format!("`{ident}` is not a field of this model"))
+            })?;
+            if columns.contains(column) {
+                return Err(syn::Error::new(ident.span(), format!("`{ident}` is listed twice in this index")));
+            }
+            columns.push(column.clone());
+        }
+        let name = match &index.name {
+            Some(lit) => {
+                let name = lit.value();
+                if name.is_empty()
+                    || name.len() > 63
+                    || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return Err(syn::Error::new(
+                        lit.span(),
+                        "index name must be 1..=63 ASCII letters, digits or `_`",
+                    ));
+                }
+                name
+            }
+            None => index_name(if index.unique { "ux" } else { "ix" }, &table, &columns),
+        };
+        if !index_names.insert(name.to_ascii_lowercase()) {
+            return Err(syn::Error::new(index.span, format!("duplicate index name `{name}`")));
+        }
+        if !index_shapes.insert((columns.clone(), index.unique)) {
+            return Err(syn::Error::new(index.span, "another index already covers exactly these columns"));
+        }
+        let unique = index.unique;
+        index_defs.push(quote!(::dx::IndexDef{name:#name,columns:&[#(#columns),*],unique:#unique}));
+    }
     let count = fields.len();
     let vis = &d.vis;
     let cols_ident = syn::Ident::new(&format!("{}Cols", name), name.span());
     Ok(quote! {
-        impl ::dx::Model for #name{const META: ::dx::ModelMeta=::dx::ModelMeta{name:stringify!(#name),table:#table,columns:&[#(#cols),*]};}
+        impl ::dx::Model for #name{const META: ::dx::ModelMeta=::dx::ModelMeta{name:stringify!(#name),table:#table,columns:&[#(#cols),*],indexes:&[#(#index_defs),*]};}
         impl ::dx::Record for #name{
             fn values(&self)->Vec<::dx::Value>{vec![#(#enc),*]}
             fn from_values(values:&[::dx::Value])->::dx::Result<Self>{if values.len()!=#count{return Err(::dx::Error::Validation("row shape does not match model".into()));}Ok(Self{#(#dec),*})}
