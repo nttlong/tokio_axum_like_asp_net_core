@@ -473,6 +473,60 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
         self
     }
 
+    pub fn use_memory_cache(&mut self) -> &mut Self {
+        self.di.use_memory_cache();
+        self
+    }
+
+    pub fn use_cache(&mut self, settings: unvs_commons::CacheSettings) -> &mut Self {
+        self.di.use_cache(settings);
+        self
+    }
+
+    pub fn use_cache_from_config(&mut self, path: &str) -> &mut Self {
+        self.di.use_cache_from_config(path);
+        self
+    }
+
+    pub fn use_cache_backend<C, Fut>(
+        &mut self,
+        connect: impl Fn() -> Fut + Send + Sync + 'static,
+    ) -> &mut Self
+    where
+        C: unvs_commons::Cache + 'static,
+        Fut: Future<Output = Result<C, BoxError>> + Send + 'static,
+    {
+        self.di.use_cache_backend(connect);
+        self
+    }
+
+    pub fn use_memory_bus(&mut self) -> &mut Self {
+        self.di.use_memory_bus();
+        self
+    }
+
+    pub fn use_bus(&mut self, settings: unvs_commons::BusSettings) -> &mut Self {
+        self.di.use_bus(settings);
+        self
+    }
+
+    pub fn use_bus_from_config(&mut self, path: &str) -> &mut Self {
+        self.di.use_bus_from_config(path);
+        self
+    }
+
+    pub fn use_bus_backend<B, Fut>(
+        &mut self,
+        connect: impl Fn() -> Fut + Send + Sync + 'static,
+    ) -> &mut Self
+    where
+        B: unvs_commons::MessageBus + 'static,
+        Fut: Future<Output = Result<B, BoxError>> + Send + 'static,
+    {
+        self.di.use_bus_backend(connect);
+        self
+    }
+
     pub fn on_start<T, E, Fut>(
         &mut self,
         hook: impl Fn(Arc<T>) -> Fut + Send + Sync + 'static,

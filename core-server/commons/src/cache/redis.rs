@@ -21,12 +21,12 @@ impl RedisCache {
 }
 
 impl Cache for RedisCache {
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>> {
+    fn get_bytes<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>> {
         let mut connection = self.connection.clone();
         Box::pin(async move { Ok(connection.get::<_, Option<Vec<u8>>>(key).await?) })
     }
 
-    fn set<'a>(
+    fn set_bytes<'a>(
         &'a self,
         key: &'a str,
         value: Vec<u8>,

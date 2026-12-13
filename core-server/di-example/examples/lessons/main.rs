@@ -1,3 +1,4 @@
+use unvs_commons::{GraphBuilder, injectable, provide};
 mod l1_injectable;
 mod l2_trait_binding;
 mod l3_factory_and_instance;
@@ -8,9 +9,15 @@ mod l7_replace_for_tests;
 mod l8_errors;
 mod l9_container_scope;
 mod l10_commons;
+mod l11_app_container;
+mod l12_wire;
 
 fn title(name: &str) {
     println!("\n===== {name} =====");
+}
+#[injectable(crate = unvs_commons)]
+struct AppContainer {
+
 }
 
 #[tokio::main]
@@ -25,4 +32,8 @@ async fn main() {
     l8_errors::run().await;
     l9_container_scope::run();
     l10_commons::run().await;
+    l11_app_container::run().await;
+    l12_wire::run().await;
+    
+
 }

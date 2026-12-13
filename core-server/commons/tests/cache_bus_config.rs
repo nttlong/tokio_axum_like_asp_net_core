@@ -15,8 +15,8 @@ struct Profile {
 #[tokio::test]
 async fn memory_cache_stores_bytes_strings_and_json() {
     let cache = MemoryCache::new();
-    cache.set("raw", vec![1, 2, 3], None).await.unwrap();
-    assert_eq!(cache.get("raw").await.unwrap(), Some(vec![1, 2, 3]));
+    cache.set_bytes("raw", vec![1, 2, 3], None).await.unwrap();
+    assert_eq!(cache.get_bytes("raw").await.unwrap(), Some(vec![1, 2, 3]));
 
     cache.set_string("greeting", "xin chao", None).await.unwrap();
     assert_eq!(
@@ -28,12 +28,12 @@ async fn memory_cache_stores_bytes_strings_and_json() {
         name: "an".into(),
         age: 30,
     };
-    cache.set_json("profile", &profile, None).await.unwrap();
-    assert_eq!(cache.get_json::<Profile>("profile").await.unwrap(), Some(profile));
+    cache.set("profile", &profile).await.unwrap();
+    assert_eq!(cache.get::<Profile>("profile").await.unwrap(), Some(profile));
 
     assert!(cache.remove("raw").await.unwrap());
     assert!(!cache.remove("raw").await.unwrap());
-    assert_eq!(cache.get("missing").await.unwrap(), None);
+    assert_eq!(cache.get_bytes("missing").await.unwrap(), None);
     assert_eq!(cache.len(), 2);
 }
 
@@ -41,16 +41,16 @@ async fn memory_cache_stores_bytes_strings_and_json() {
 async fn memory_cache_expires_entries() {
     let cache = MemoryCache::new();
     cache
-        .set("short", b"x".to_vec(), Some(Duration::from_millis(20)))
+        .set_bytes("short", b"x".to_vec(), Some(Duration::from_millis(20)))
         .await
         .unwrap();
-    cache.set("long", b"y".to_vec(), None).await.unwrap();
-    assert!(cache.get("short").await.unwrap().is_some());
+    cache.set_bytes("long", b"y".to_vec(), None).await.unwrap();
+    assert!(cache.get_bytes("short").await.unwrap().is_some());
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(cache.get("short").await.unwrap(), None);
+    assert_eq!(cache.get_bytes("short").await.unwrap(), None);
     assert_eq!(cache.len(), 1);
     cache
-        .set("gone", b"z".to_vec(), Some(Duration::from_millis(1)))
+        .set_bytes("gone", b"z".to_vec(), Some(Duration::from_millis(1)))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -204,7 +204,7 @@ async fn fjall_cache_persists_across_reopen_and_expires() {
         let cache = FjallCache::open(&dir).unwrap();
         cache.set_string("keep", "disk", None).await.unwrap();
         cache
-            .set("short", b"x".to_vec(), Some(Duration::from_millis(20)))
+            .set_bytes("short", b"x".to_vec(), Some(Duration::from_millis(20)))
             .await
             .unwrap();
         cache.persist().unwrap();
@@ -212,7 +212,7 @@ async fn fjall_cache_persists_across_reopen_and_expires() {
     tokio::time::sleep(Duration::from_millis(40)).await;
     let cache = FjallCache::open(&dir).unwrap();
     assert_eq!(cache.get_string("keep").await.unwrap().as_deref(), Some("disk"));
-    assert_eq!(cache.get("short").await.unwrap(), None);
+    assert_eq!(cache.get_bytes("short").await.unwrap(), None);
     assert!(cache.remove("keep").await.unwrap());
     assert!(!cache.remove("keep").await.unwrap());
     drop(cache);
@@ -268,14 +268,14 @@ async fn fake_memcached() -> String {
 async fn memcached_cache_speaks_the_text_protocol() {
     let address = fake_memcached().await;
     let cache = MemcachedCache::connect(&format!("memcache://{address}")).await.unwrap();
-    assert_eq!(cache.get("absent").await.unwrap(), None);
-    cache.set("bin", vec![0, 13, 10, 255], Some(Duration::from_secs(5))).await.unwrap();
-    assert_eq!(cache.get("bin").await.unwrap(), Some(vec![0, 13, 10, 255]));
-    cache.set_json("p", &Profile { name: "c".into(), age: 1 }, None).await.unwrap();
-    assert_eq!(cache.get_json::<Profile>("p").await.unwrap().unwrap().name, "c");
+    assert_eq!(cache.get_bytes("absent").await.unwrap(), None);
+    cache.set_bytes("bin", vec![0, 13, 10, 255], Some(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(cache.get_bytes("bin").await.unwrap(), Some(vec![0, 13, 10, 255]));
+    cache.set("p", &Profile { name: "c".into(), age: 1 }).await.unwrap();
+    assert_eq!(cache.get::<Profile>("p").await.unwrap().unwrap().name, "c");
     assert!(cache.remove("bin").await.unwrap());
     assert!(!cache.remove("bin").await.unwrap());
-    assert!(cache.get("has space").await.is_err());
+    assert!(cache.get_bytes("has space").await.is_err());
 }
 
 #[tokio::test]

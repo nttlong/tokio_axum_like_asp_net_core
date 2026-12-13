@@ -75,12 +75,12 @@ impl MemoryCache {
 }
 
 impl Cache for MemoryCache {
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>> {
+    fn get_bytes<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>> {
         let value = self.read(key);
         Box::pin(async move { Ok(value) })
     }
 
-    fn set<'a>(
+    fn set_bytes<'a>(
         &'a self,
         key: &'a str,
         value: Vec<u8>,

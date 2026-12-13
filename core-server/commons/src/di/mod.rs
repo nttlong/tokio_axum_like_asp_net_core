@@ -56,6 +56,10 @@ impl Dependency {
 pub trait Injectable: Sized + Send + Sync + 'static {
     fn dependencies() -> Vec<Dependency>;
     fn construct(resolved: &Resolved<'_>) -> Result<Self, BoxError>;
+
+    fn register_dependencies(builder: &mut GraphBuilder) {
+        let _ = builder;
+    }
 }
 
 pub trait Deps: Sized + Send + Sync + 'static {
@@ -341,6 +345,7 @@ impl Error for DiError {
 pub struct GraphBuilder {
     providers: Vec<Provider>,
     replacements: Vec<Provider>,
+    autos: Vec<Provider>,
     start_hooks: Vec<Hook>,
     stop_hooks: Vec<Hook>,
     hook_timeout: Duration,
@@ -351,6 +356,7 @@ impl Default for GraphBuilder {
         Self {
             providers: Vec::new(),
             replacements: Vec::new(),
+            autos: Vec::new(),
             start_hooks: Vec::new(),
             stop_hooks: Vec::new(),
             hook_timeout: DEFAULT_HOOK_TIMEOUT,
@@ -368,6 +374,10 @@ impl fmt::Debug for GraphBuilder {
             .field(
                 "replacements",
                 &self.replacements.iter().map(|p| p.name).collect::<Vec<_>>(),
+            )
+            .field(
+                "autos",
+                &self.autos.iter().map(|p| p.name).collect::<Vec<_>>(),
             )
             .field("start_hooks", &self.start_hooks.len())
             .field("stop_hooks", &self.stop_hooks.len())
@@ -389,8 +399,8 @@ impl GraphBuilder {
         self
     }
 
-    pub fn provide<T: Injectable>(&mut self) -> &mut Self {
-        self.push(Provider {
+    fn injectable_provider<T: Injectable>() -> Provider {
+        Provider {
             id: TypeId::of::<T>(),
             name: type_name::<T>(),
             kind: ProviderKind::Injectable,
@@ -398,7 +408,46 @@ impl GraphBuilder {
             construct: Construct::Sync(Arc::new(|resolved| {
                 Ok(Arc::new(Arc::new(T::construct(resolved)?)) as Erased)
             })),
-        })
+        }
+    }
+
+    pub fn provide<T: Injectable>(&mut self) -> &mut Self {
+        self.push(Self::injectable_provider::<T>());
+        T::register_dependencies(self);
+        self
+    }
+
+    fn knows(&self, id: TypeId) -> bool {
+        self.providers
+            .iter()
+            .chain(self.replacements.iter())
+            .chain(self.autos.iter())
+            .any(|p| p.id == id)
+    }
+
+    pub fn provide_auto<T: Injectable>(&mut self) -> &mut Self {
+        if !self.knows(TypeId::of::<T>()) {
+            self.autos.push(Self::injectable_provider::<T>());
+            T::register_dependencies(self);
+        }
+        self
+    }
+
+    pub fn auto_with<T: ?Sized + 'static>(
+        &mut self,
+        register: impl FnOnce(&mut GraphBuilder),
+    ) -> &mut Self {
+        if self.knows(TypeId::of::<T>()) {
+            return self;
+        }
+        let mut scratch = GraphBuilder::new();
+        register(&mut scratch);
+        for provider in scratch.providers.into_iter().chain(scratch.autos) {
+            if !self.knows(provider.id) {
+                self.autos.push(provider);
+            }
+        }
+        self
     }
 
     pub fn factory<T, D, E>(
@@ -619,6 +668,12 @@ impl GraphBuilder {
                     index.insert(provider.id, providers.len());
                     providers.push(provider.clone());
                 }
+            }
+        }
+        for provider in &self.autos {
+            if !index.contains_key(&provider.id) {
+                index.insert(provider.id, providers.len());
+                providers.push(provider.clone());
             }
         }
 
@@ -1023,3 +1078,70 @@ macro_rules! bind {
 }
 
 pub use crate::{bind, provide};
+
+#[cfg(feature = "config")]
+mod wire;
+#[cfg(feature = "config")]
+pub use wire::{Wired, wire, wire_with};
+
+#[doc(hidden)]
+pub mod __auto {
+    use super::{GraphBuilder, Injectable};
+    use std::marker::PhantomData;
+
+    pub struct Probe<T: ?Sized>(PhantomData<fn() -> Box<T>>);
+
+    impl<T: ?Sized> Probe<T> {
+        pub const fn new() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    pub trait ViaInjectable {
+        fn register(&self, builder: &mut GraphBuilder);
+    }
+
+    impl<T: Injectable> ViaInjectable for &&Probe<T> {
+        fn register(&self, builder: &mut GraphBuilder) {
+            builder.provide_auto::<T>();
+        }
+    }
+
+    pub trait ViaKnown {
+        fn register(&self, builder: &mut GraphBuilder);
+    }
+
+    impl ViaKnown for &Probe<dyn crate::cache::Cache> {
+        fn register(&self, builder: &mut GraphBuilder) {
+            builder.auto_with::<dyn crate::cache::Cache>(|b| {
+                b.use_memory_cache();
+            });
+        }
+    }
+
+    impl ViaKnown for &Probe<dyn crate::bus::MessageBus> {
+        fn register(&self, builder: &mut GraphBuilder) {
+            builder.auto_with::<dyn crate::bus::MessageBus>(|b| {
+                b.use_memory_bus();
+            });
+        }
+    }
+
+    #[cfg(feature = "config")]
+    impl<T> ViaKnown for &Probe<crate::config::Config<T>>
+    where
+        T: serde::de::DeserializeOwned + Send + Sync + 'static,
+    {
+        fn register(&self, builder: &mut GraphBuilder) {
+            builder.auto_config_root::<T>();
+        }
+    }
+
+    pub trait ViaNothing {
+        fn register(&self, builder: &mut GraphBuilder);
+    }
+
+    impl<T: ?Sized> ViaNothing for Probe<T> {
+        fn register(&self, _: &mut GraphBuilder) {}
+    }
+}

@@ -1,0 +1,7 @@
+app:
+  api: api-v1
+  name: web-example
+cache:
+  provider: memory
+auth:
+  api_key: dev-key-123

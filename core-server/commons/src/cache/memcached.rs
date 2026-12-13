@@ -97,7 +97,7 @@ fn server_error(line: &str) -> BoxError {
 }
 
 impl Cache for MemcachedCache {
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>> {
+    fn get_bytes<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>> {
         Box::pin(async move {
             Self::check_key(key)?;
             self.run(format!("get {key}\r\n").into_bytes(), async |connection| {
@@ -125,7 +125,7 @@ impl Cache for MemcachedCache {
         })
     }
 
-    fn set<'a>(
+    fn set_bytes<'a>(
         &'a self,
         key: &'a str,
         value: Vec<u8>,

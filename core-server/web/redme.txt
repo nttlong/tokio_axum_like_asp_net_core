@@ -1,0 +1,12 @@
+This is sample project
+root                                                                                 
+                                                                                     
+   Services <--all service such as DbService, Cache,... must be here , this is folder
+                                                                                     
+   models   <-- all model or will be place here       ,his is folder                 
+                                                                                     
+   repo    <--  folder create repo that can use in any services                      
+                                                                                     
+   controllers      <-- all controller here each controller palce in seperated folder
+                                                                                     
+   app_conatiner    <-- establish services in app_conatainer                         

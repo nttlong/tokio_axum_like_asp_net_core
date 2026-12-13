@@ -74,6 +74,12 @@ impl Parse for InjectableArgs {
 #[proc_macro_attribute]
 pub fn injectable(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = syn::parse_macro_input!(attr as InjectableArgs);
+    if let Ok(syn::Item::Impl(block)) = syn::parse::<syn::Item>(item.clone()) {
+        return match expand_injectable_impl(block, &args.krate) {
+            Ok(tokens) => tokens.into(),
+            Err(error) => error.to_compile_error().into(),
+        };
+    }
     let item = match parse_struct(item, "injectable") {
         Ok(item) => item,
         Err(error) => return error.to_compile_error().into(),
@@ -103,10 +109,18 @@ fn expand_injectable(
     let mut new_values = Vec::new();
     let mut construct_values = Vec::new();
     let mut dependencies = Vec::new();
+    let mut registrations = Vec::new();
     for (index, field) in item.fields.iter_mut().enumerate() {
         let before = field.attrs.len();
         field.attrs.retain(|a| !a.path().is_ident("no_inject"));
         let skip = field.attrs.len() != before;
+        let config = match take_config_attr(&mut field.attrs) {
+            Ok(config) => config,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
         let label = field
             .ident
             .as_ref()
@@ -122,6 +136,7 @@ fn expand_injectable(
             let ty = &field.ty;
             params.push(quote! { #param: #ty });
             dependencies.push(quote! { #di::Dependency::of::<#inner>() });
+            registrations.push(registration(di, inner, config.as_deref()));
             (quote! { #param }, quote! { resolved.get::<#inner>()? })
         } else {
             errors.push(syn::Error::new_spanned(
@@ -172,9 +187,136 @@ fn expand_injectable(
                 let _ = resolved;
                 ::std::result::Result::Ok(#construct_body)
             }
+
+            #[allow(unused_imports)]
+            fn register_dependencies(builder: &mut #di::GraphBuilder) {
+                use #di::__auto::{ViaInjectable as _, ViaKnown as _, ViaNothing as _};
+                let _ = &builder;
+                #(#registrations)*
+            }
         }
     };
     Ok((item, generated))
+}
+
+fn registration(di: &Path, inner: &Type, config: Option<&str>) -> TokenStream2 {
+    match config {
+        Some(section) => quote! { builder.auto_config::<#inner>(#section); },
+        None => quote! { (&&&#di::__auto::Probe::<#inner>::new()).register(builder); },
+    }
+}
+
+fn take_config_attr(attrs: &mut Vec<Attribute>) -> syn::Result<Option<String>> {
+    let Some(position) = attrs.iter().position(|a| a.path().is_ident("config")) else {
+        return Ok(None);
+    };
+    let attr = attrs.remove(position);
+    match &attr.meta {
+        Meta::Path(_) => Ok(Some(String::new())),
+        Meta::List(_) => Ok(Some(attr.parse_args::<LitStr>()?.value())),
+        Meta::NameValue(_) => Err(syn::Error::new_spanned(
+            attr,
+            "use `#[config]` for the whole file or `#[config(\"section\")]` for one section",
+        )),
+    }
+}
+
+fn expand_injectable_impl(mut block: ItemImpl, di: &Path) -> syn::Result<TokenStream2> {
+    if !block.generics.params.is_empty() || block.trait_.is_some() {
+        return Err(syn::Error::new_spanned(
+            &block.self_ty,
+            "`#[injectable]` on an impl block needs a plain `impl Type { fn new(..) }` without generics or traits",
+        ));
+    }
+    let marked = block.items.iter().position(|item| {
+        matches!(item, ImplItem::Fn(f) if f.attrs.iter().any(|a| a.path().is_ident("inject")))
+    });
+    let named = block
+        .items
+        .iter()
+        .position(|item| matches!(item, ImplItem::Fn(f) if f.sig.ident == "new"));
+    let Some(position) = marked.or(named) else {
+        return Err(syn::Error::new_spanned(
+            &block.self_ty,
+            "`#[injectable]` on an impl block needs a constructor: `fn new(..) -> Self` or a function marked `#[inject]`",
+        ));
+    };
+    let ImplItem::Fn(constructor) = &mut block.items[position] else {
+        unreachable!()
+    };
+    constructor.attrs.retain(|a| !a.path().is_ident("inject"));
+    let mut errors = Errors::default();
+    let mut dependencies = Vec::new();
+    let mut registrations = Vec::new();
+    let mut arguments = Vec::new();
+    for input in constructor.sig.inputs.iter_mut() {
+        let FnArg::Typed(typed) = input else {
+            errors.push(syn::Error::new_spanned(
+                &*input,
+                "an injectable constructor cannot take `self`",
+            ));
+            continue;
+        };
+        let config = match take_config_attr(&mut typed.attrs) {
+            Ok(config) => config,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let Some(inner) = arc_inner(&typed.ty) else {
+            errors.push(syn::Error::new_spanned(
+                &typed.ty,
+                "constructor parameters must be `Arc<T>` or `Arc<dyn Trait>` so they can be injected",
+            ));
+            continue;
+        };
+        dependencies.push(quote! { #di::Dependency::of::<#inner>() });
+        registrations.push(registration(di, inner, config.as_deref()));
+        arguments.push(quote! { resolved.get::<#inner>()? });
+    }
+    errors.finish()?;
+    let ident = &constructor.sig.ident;
+    let fallible = match &constructor.sig.output {
+        ReturnType::Type(_, ty) => match &**ty {
+            Type::Path(path) => path
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "Result"),
+            _ => false,
+        },
+        ReturnType::Default => false,
+    };
+    let call = if fallible {
+        quote! { Self::#ident(#(#arguments),*).map_err(::std::convert::Into::into) }
+    } else {
+        quote! { ::std::result::Result::Ok(Self::#ident(#(#arguments),*)) }
+    };
+    let self_ty = &block.self_ty;
+    Ok(quote! {
+        #block
+
+        impl #di::Injectable for #self_ty {
+            fn dependencies() -> ::std::vec::Vec<#di::Dependency> {
+                ::std::vec![#(#dependencies),*]
+            }
+
+            fn construct(
+                resolved: &#di::Resolved<'_>,
+            ) -> ::std::result::Result<Self, #di::BoxError> {
+                let _ = resolved;
+                #call
+            }
+
+            #[allow(unused_imports)]
+            fn register_dependencies(builder: &mut #di::GraphBuilder) {
+                use #di::__auto::{ViaInjectable as _, ViaKnown as _, ViaNothing as _};
+                let _ = &builder;
+                #(#registrations)*
+            }
+        }
+    })
 }
 
 struct ControllerArgs {
@@ -184,13 +326,21 @@ struct ControllerArgs {
 
 impl Parse for ControllerArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let prefix: LitStr = input.parse()?;
+        let prefix: LitStr = if input.peek(LitStr) {
+            input.parse()?
+        } else {
+            LitStr::new("", Span::call_site())
+        };
         let mut resource = None;
+        let mut first = prefix.value().is_empty() && !input.peek(Token![,]);
         while !input.is_empty() {
-            input.parse::<Token![,]>()?;
-            if input.is_empty() {
-                break;
+            if !first {
+                input.parse::<Token![,]>()?;
+                if input.is_empty() {
+                    break;
+                }
             }
+            first = false;
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             if key != "resource" {
@@ -603,13 +753,50 @@ struct RouteEntry {
     check: TokenStream2,
 }
 
-fn expand_routes(attr: TokenStream2, mut item: ItemImpl) -> syn::Result<TokenStream2> {
-    if !attr.is_empty() {
-        return Err(syn::Error::new_spanned(
-            attr,
-            "`#[routes]` takes no arguments",
-        ));
+struct RoutesArgs(LitStr);
+
+impl Parse for RoutesArgs {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        if !input.peek(LitStr) {
+            let key: Ident = input.parse()?;
+            if key != "path" {
+                return Err(syn::Error::new(key.span(), "expected `path = \"/prefix\"`"));
+            }
+            input.parse::<Token![=]>()?;
+        }
+        let lit: LitStr = input.parse()?;
+        if input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+        }
+        if !input.is_empty() {
+            return Err(input.error("`#[routes]` accepts only a path prefix"));
+        }
+        Ok(Self(lit))
     }
+}
+
+fn expand_routes(attr: TokenStream2, mut item: ItemImpl) -> syn::Result<TokenStream2> {
+    let group = if attr.is_empty() {
+        None
+    } else {
+        let lit: LitStr = syn::parse2::<RoutesArgs>(attr)
+            .map_err(|error| {
+                syn::Error::new(
+                    error.span(),
+                    "`#[routes]` takes nothing or a path prefix: `#[routes(\"/auth\")]` or `#[routes(path = \"/auth\")]`",
+                )
+            })?
+            .0;
+        let value = lit.value();
+        if !value.starts_with('/') || value.contains(['{', '}']) {
+            return Err(syn::Error::new(
+                lit.span(),
+                "a `#[routes]` prefix starts with `/` and has no path parameters",
+            ));
+        }
+        let trimmed = value.trim_end_matches('/');
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
     if let Some((_, trait_path, _)) = &item.trait_ {
         return Err(syn::Error::new_spanned(
             trait_path,
@@ -735,13 +922,23 @@ fn expand_routes(attr: TokenStream2, mut item: ItemImpl) -> syn::Result<TokenStr
             ));
             continue;
         }
-        let args = match found[0].parse_args::<RouteArgs>() {
+        let mut args = match found[0].parse_args::<RouteArgs>() {
             Ok(args) => args,
             Err(error) => {
                 errors.push(error);
                 continue;
             }
         };
+        if let Some(group) = &group {
+            let route = args.path.value();
+            if route.starts_with('/') {
+                let joined = match route.trim_start_matches('/') {
+                    "" => group.clone(),
+                    rest => format!("{group}/{rest}"),
+                };
+                args.path = LitStr::new(&joined, args.path.span());
+            }
+        }
         let policies = match parse_policy_attrs(&policy_attrs, "route") {
             Ok(policies) => policies,
             Err(error) => {

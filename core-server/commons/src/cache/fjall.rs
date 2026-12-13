@@ -62,12 +62,12 @@ impl FjallCache {
 }
 
 impl Cache for FjallCache {
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>> {
+    fn get_bytes<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>> {
         let result = self.read(key);
         Box::pin(async move { result })
     }
 
-    fn set<'a>(
+    fn set_bytes<'a>(
         &'a self,
         key: &'a str,
         value: Vec<u8>,

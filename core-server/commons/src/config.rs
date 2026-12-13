@@ -618,6 +618,18 @@ impl Config {
         ConfigLoader::new().file(path.as_ref()).load()
     }
 
+    pub fn locate(name: &str) -> Result<Self, ConfigError> {
+        let beside_exe = exe_dir_file(name)?;
+        if beside_exe.is_file() {
+            return Self::load(beside_exe);
+        }
+        let in_current_dir = Path::new(name);
+        if in_current_dir.is_file() {
+            return Self::load(in_current_dir);
+        }
+        Ok(Self::empty())
+    }
+
     pub fn from_yaml(text: &str) -> Result<Self, ConfigError> {
         ConfigLoader::new()
             .env_prefix(None)
@@ -636,6 +648,18 @@ impl Config {
             value: Arc::new(value),
         })
     }
+
+    pub fn section_of<T: DeserializeOwned>(&self, path: &str) -> Result<Config<T>, ConfigError> {
+        let value = self.get::<T>(path)?;
+        Ok(Config {
+            root: self.root.clone(),
+            secret_paths: self.secret_paths.clone(),
+            secret_values: self.secret_values.clone(),
+            sources: self.sources.clone(),
+            reads: AtomicU64::new(0),
+            value: Arc::new(value),
+        })
+    }
 }
 
 impl<T: DeserializeOwned> Config<T> {
@@ -650,6 +674,19 @@ impl<T: DeserializeOwned> Config<T> {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         Config::from_yaml(text)?.typed("")
     }
+
+    pub fn from_exe_dir() -> Result<Self, ConfigError> {
+        Self::new(exe_dir_file("config.yaml")?)
+    }
+}
+
+pub fn exe_dir_file(name: &str) -> Result<PathBuf, ConfigError> {
+    let exe = std::env::current_exe().map_err(|error| ConfigError::Io {
+        path: "<current exe>".to_string(),
+        message: error.to_string(),
+    })?;
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    Ok(dir.join(name))
 }
 
 impl<T> Deref for Config<T> {
@@ -749,5 +786,23 @@ impl crate::di::GraphBuilder {
     {
         let path = path.to_string();
         self.factory::<T, (Arc<Config>,), ConfigError>(move |(config,)| config.get::<T>(&path))
+    }
+
+    pub fn auto_config<T>(&mut self, path: &str) -> &mut Self
+    where
+        T: DeserializeOwned + Send + Sync + 'static,
+    {
+        self.auto_with::<T>(|b| {
+            b.config_section::<T>(path);
+        })
+    }
+
+    pub fn auto_config_root<T>(&mut self) -> &mut Self
+    where
+        T: DeserializeOwned + Send + Sync + 'static,
+    {
+        self.auto_with::<Config<T>>(|b| {
+            b.factory::<Config<T>, (Arc<Config>,), ConfigError>(|(config,)| config.section_of::<T>(""));
+        })
     }
 }

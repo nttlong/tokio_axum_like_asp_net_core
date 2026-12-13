@@ -1,20 +1,17 @@
+use crate::models::health::HealthOutput;
+use crate::services::health_service::HealthService;
 use unvs::web::prelude::*;
-
-#[dto(output)]
-pub struct HealthOutput {
-    pub status: String,
-}
 
 #[controller("/health")]
 #[public]
-pub struct HealthController;
+pub struct HealthController {
+    health: Arc<HealthService>,
+}
 
 #[routes]
 impl HealthController {
     #[route(path = "/", methods = [GET])]
     pub async fn health(&self) -> HealthOutput {
-        HealthOutput {
-            status: "ok".to_owned(),
-        }
+        self.health.check().await
     }
 }

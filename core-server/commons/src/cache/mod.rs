@@ -25,9 +25,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub trait Cache: Send + Sync {
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>>;
+    fn get_bytes<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, BoxError>>;
 
-    fn set<'a>(
+    fn set_bytes<'a>(
         &'a self,
         key: &'a str,
         value: Vec<u8>,
@@ -40,7 +40,7 @@ pub trait Cache: Send + Sync {
 pub trait CacheExt: Cache {
     fn get_string<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<String>, BoxError>> {
         Box::pin(async move {
-            match self.get(key).await? {
+            match self.get_bytes(key).await? {
                 Some(bytes) => Ok(Some(String::from_utf8(bytes)?)),
                 None => Ok(None),
             }
@@ -53,16 +53,16 @@ pub trait CacheExt: Cache {
         value: &str,
         ttl: Option<Duration>,
     ) -> BoxFuture<'a, Result<(), BoxError>> {
-        self.set(key, value.as_bytes().to_vec(), ttl)
+        self.set_bytes(key, value.as_bytes().to_vec(), ttl)
     }
 
     #[cfg(feature = "serde")]
-    fn get_json<'a, T>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<T>, BoxError>>
+    fn get<'a, T>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<T>, BoxError>>
     where
         T: serde::de::DeserializeOwned + Send + 'a,
     {
         Box::pin(async move {
-            match self.get(key).await? {
+            match self.get_bytes(key).await? {
                 Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
                 None => Ok(None),
             }
@@ -70,7 +70,15 @@ pub trait CacheExt: Cache {
     }
 
     #[cfg(feature = "serde")]
-    fn set_json<'a, T>(
+    fn set<'a, T>(&'a self, key: &'a str, value: &T) -> BoxFuture<'a, Result<(), BoxError>>
+    where
+        T: serde::Serialize + ?Sized,
+    {
+        self.set_with_ttl(key, value, None)
+    }
+
+    #[cfg(feature = "serde")]
+    fn set_with_ttl<'a, T>(
         &'a self,
         key: &'a str,
         value: &T,
@@ -80,7 +88,7 @@ pub trait CacheExt: Cache {
         T: serde::Serialize + ?Sized,
     {
         match serde_json::to_vec(value) {
-            Ok(bytes) => self.set(key, bytes, ttl),
+            Ok(bytes) => self.set_bytes(key, bytes, ttl),
             Err(error) => Box::pin(async move { Err(error.into()) }),
         }
     }

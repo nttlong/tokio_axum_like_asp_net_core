@@ -4181,6 +4181,7 @@ dependencies = [
 name = "web-example"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tokio",
  "unvs",
 ]

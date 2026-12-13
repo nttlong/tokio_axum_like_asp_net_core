@@ -27,6 +27,51 @@ let server = Config::<ServerInfo>::section("config.yaml", "server")?;
 
 `Config<T>` derefs to `T`. `builder.use_config(config)` registers both `Arc<Config<T>>` and `Arc<T>`, so services can take `Arc<AppInfo>` directly. Untyped `Config` (`Config<()>`) still reads any path with `get::<T>("a.b")`.
 
+## Automatic wiring
+
+`provide::<T>()` also registers everything `T` needs, recursively, so one call wires a whole tree.
+
+| Field or constructor parameter | Registered automatically as |
+|---|---|
+| `Arc<S>` where `S` is `#[injectable]` | `S`, and then its own dependencies |
+| `Arc<Config<X>>` | `X` read from the root of the loaded config |
+| `#[config] Arc<X>` / `#[config("db")] Arc<X>` | `X` read from the whole file / from section `db` |
+| `Arc<dyn Cache>` | `MemoryCache` |
+| `Arc<dyn MessageBus>` | `MemoryBus` |
+
+Anything you register yourself (`provide!`, `factory`, `bind!`, `use_redis_cache`, ...) wins over the automatic choice, whatever the order. Other trait objects still need `bind!`: Rust cannot discover implementations on its own.
+
+`#[injectable]` also goes on an `impl` block, for constructor injection. It uses the `#[inject]` function, or `new`; returning `Result<Self, E>` is allowed.
+
+```text
+struct DbService { url: String }
+
+#[injectable]
+impl DbService {
+    fn new(cfg: Arc<Config<AppInfo>>) -> Self {
+        Self { url: format!("{}:{}", cfg.bind, cfg.port) }
+    }
+}
+
+#[injectable]
+struct AppContainer {
+    cfg: Arc<Config<AppInfo>>,
+    db_service: Arc<DbService>,
+    cache: Arc<dyn Cache>,
+}
+
+let app = di::wire::<AppContainer>().await?;
+app.cache.set("user:1", &user).await?;
+let user: Option<User> = app.cache.get("user:1").await?;
+app.shutdown().await;
+```
+
+`di::wire::<T>()` loads `config.yaml` from the executable's folder, else from the current folder, else starts empty. It takes the cache from a `cache:` section and the bus from a `bus:` section when present, builds the graph and returns `Wired<T>`, which derefs to `T`. Use `di::wire_with::<T>(|builder| ...)` to add or override registrations. `Config::<T>::from_exe_dir()` reads the `config.yaml` beside the executable.
+
+## Cache API
+
+`get::<T>(key)`, `set(key, &value)` and `set_with_ttl(key, &value, ttl)` store values as JSON. `get_string`/`set_string` store text, and the trait methods `get_bytes`/`set_bytes`/`remove` work on raw bytes.
+
 ## Backends
 
 | Backend | Builder call | Settings (`provider:`) | Notes |
@@ -135,7 +180,7 @@ In a web app the server already registers `Arc<Config>`, so only `config_section
 | Feature | Enables |
 |---|---|
 | `config` | typed `Config<T>`, `use_config`, `config_section`, `use_*_from_config` (implies `serde`) |
-| `serde` | `CacheSettings`, `BusSettings`, `get_json`/`set_json`, `publish_json`, `Message::json` |
+| `serde` | `CacheSettings`, `BusSettings`, typed `get`/`set`/`set_with_ttl`, `publish_json`, `Message::json` |
 | `cache-all` | `cache-redis`, `cache-memcached`, `cache-fjall` |
 | `bus-all` | `bus-redis`, `bus-nats`, `bus-kafka`, `bus-rabbitmq` |
 

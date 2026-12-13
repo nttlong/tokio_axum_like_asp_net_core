@@ -6,3 +6,4 @@ edition.workspace = true
 [dependencies]
 unvs = { path = ".." }
 tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }

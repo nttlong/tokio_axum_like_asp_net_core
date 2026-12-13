@@ -1,0 +1,46 @@
+
+
+Mong muon DI nhu sau:
+
+struct Congfig {
+
+}
+impl Congfig {
+    pub fn new () {
+        //lay dung dan hien tai chay app.exe doc file yaml trong do
+    }
+}
+struct DbService {
+    db <-- bien dung ve db
+    /*
+    ┌────────────────────────────────────────────┐
+    │                                            │
+    │  Tu dong DI                                │
+    │                                            │
+    └───────────────────┬────────────────────────┘
+                        │                         
+                        │                         
+                        ▼                         
+    */
+    pub fn new(cfg:Congfig) {
+
+    }
+
+
+}
+struct Cache {
+    pub fn new (cfg:Congfig) {
+
+    }
+}
+
+
+struct AppContainer {
+    cfg:Congfig
+    db_service: DbService
+    cache: Cache hoac dung luon cach da co trong thu vien commons
+}
+// sau do dung di wire AppContainer
+app_container=di::wire<AppContainer>()
+app_container.cache.get<T>(key)
+app_container.cache.set<T>(key,data T)

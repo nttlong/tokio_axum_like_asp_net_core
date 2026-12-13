@@ -4,6 +4,18 @@ description = "Web layer of unvs: controllers, routing, request context, securit
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["cache-all", "bus-all"]
+cache-all = ["unvs_commons/cache-all"]
+cache-redis = ["unvs_commons/cache-redis"]
+cache-memcached = ["unvs_commons/cache-memcached"]
+cache-fjall = ["unvs_commons/cache-fjall"]
+bus-all = ["unvs_commons/bus-all"]
+bus-redis = ["unvs_commons/bus-redis"]
+bus-nats = ["unvs_commons/bus-nats"]
+bus-kafka = ["unvs_commons/bus-kafka"]
+bus-rabbitmq = ["unvs_commons/bus-rabbitmq"]
+
 [dependencies]
 axum = "0.8.9"
 bytes = "1.12.2"
