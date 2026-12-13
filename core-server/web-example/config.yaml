@@ -5,3 +5,10 @@ cache:
   provider: memory
 auth:
   api_key: dev-key-123
+db:
+  provider: postgres
+  server: 127.0.0.1
+  port: 5432
+  username: postgres
+  password: ${PG_PASSWORD:-123}
+  database: mydb

@@ -5,13 +5,14 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["config", "cache-all", "bus-all"]
+default = ["config", "cache-all", "bus-all", "db"]
 serde = ["dep:serde", "dep:serde_json"]
 config = ["serde", "dep:serde_yaml_ng"]
 cache-all = ["cache-redis", "cache-memcached", "cache-fjall"]
 cache-redis = ["dep:redis"]
 cache-memcached = ["tokio/net", "tokio/io-util"]
 cache-fjall = ["dep:fjall"]
+db = ["dep:dx", "serde"]
 bus-all = ["bus-redis", "bus-nats", "bus-kafka", "bus-rabbitmq"]
 bus-redis = ["dep:redis", "dep:futures-util"]
 bus-nats = ["dep:async-nats", "dep:futures-util"]
@@ -19,6 +20,7 @@ bus-kafka = ["dep:rskafka", "dep:chrono", "dep:futures-util"]
 bus-rabbitmq = ["dep:lapin", "dep:futures-util"]
 
 [dependencies]
+dx = { version = "0.1.0-alpha.1", path = "../orm/crates/dx", optional = true }
 unvs_macros = { version = "0.1.0", path = "../macros" }
 tokio = { version = "1.54.2", features = ["time", "sync"] }
 serde = { version = "1.0.230", features = ["derive"], optional = true }

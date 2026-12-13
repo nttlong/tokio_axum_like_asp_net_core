@@ -3984,6 +3984,7 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "chrono",
+ "dx",
  "fjall",
  "futures-util",
  "lapin",
@@ -4181,6 +4182,7 @@ dependencies = [
 name = "web-example"
 version = "0.1.0"
 dependencies = [
+ "models",
  "serde",
  "tokio",
  "unvs",

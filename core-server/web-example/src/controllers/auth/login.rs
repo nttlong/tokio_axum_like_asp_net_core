@@ -1,4 +1,5 @@
 use super::auth::AuthController;
+use crate::server::auth::AuthSettings;
 use super::me::MeOutput;
 use unvs::web::prelude::*;
 use unvs::web::security::{TokenRequest, TokenResponse};
@@ -6,9 +7,13 @@ use unvs::web::security::{TokenRequest, TokenResponse};
 const DEMO_USERNAME: &str = "admin";
 const DEMO_PASSWORD: &str = "admin";
 
-#[routes]
+#[route("/auth")]
 impl AuthController {
-    #[route(path = "/login", methods = [POST], input = form)]
+    fn new(#[config("auth")] settings: Arc<AuthSettings>) -> Self {
+        Self { settings }
+    }
+
+    #[api(path = "/login", methods = [POST], input = form)]
     #[public]
     pub async fn login(&self, input: TokenRequest) -> Result<TokenResponse, AppError> {
         let accepted = input.grant_type == "password"
@@ -20,7 +25,7 @@ impl AuthController {
         Ok(TokenResponse::bearer(self.settings.api_key.clone()).expires_in(3600))
     }
 
-    #[route(path = "/me", methods = [GET])]
+    #[api(path = "/me", methods = [GET])]
     pub async fn me(&self) -> Result<MeOutput, AppError> {
         Ok(MeOutput {
             username: DEMO_USERNAME.to_owned(),

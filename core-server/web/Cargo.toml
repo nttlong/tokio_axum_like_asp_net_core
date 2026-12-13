@@ -5,7 +5,8 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["cache-all", "bus-all"]
+default = ["cache-all", "bus-all", "db"]
+db = ["unvs_commons/db"]
 cache-all = ["unvs_commons/cache-all"]
 cache-redis = ["unvs_commons/cache-redis"]
 cache-memcached = ["unvs_commons/cache-memcached"]

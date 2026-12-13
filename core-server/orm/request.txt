@@ -1,0 +1,14 @@
+ORm need the way to make a repo, support multi tenant
+1- Silo Model
+2- Bridge Model
+3- Shared Database: allow DEV name field of tenant
+
+Exmaple:
+
+strutc MyRepo {
+    user: Users
+    department: Department
+}
+
+repo=orm::get_repo(schema_name:'test);
+repo.user.first(p=>p.name=="xxx") similar c#

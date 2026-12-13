@@ -208,6 +208,10 @@ impl ModelMeta {
 pub trait Model {
     const META: ModelMeta;
 }
+pub trait Columns: Model {
+    type Columns: Copy;
+    const COLUMNS: Self::Columns;
+}
 pub trait Record: Model + Sized {
     fn values(&self) -> Vec<Value>;
     fn from_values(values: &[Value]) -> Result<Self>;

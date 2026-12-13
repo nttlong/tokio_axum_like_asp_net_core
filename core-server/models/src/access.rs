@@ -5,6 +5,17 @@ use std::collections::BTreeSet;
 
 const GLOBAL: TenantContext = TenantContext::Global;
 
+pub async fn sync_tables(db: &dx::Db) -> dx::Result<()> {
+    db.sync::<SysUser>().await?;
+    db.sync::<SysRole>().await?;
+    db.sync::<SysUserRole>().await?;
+    db.sync::<SysView>().await?;
+    db.sync::<SysApi>().await?;
+    db.sync::<SysViewApi>().await?;
+    db.sync::<SysRoleView>().await?;
+    db.sync::<SysRoleViewReaderScope>().await
+}
+
 pub fn sync_all(db: &mut Database) -> dx::Result<()> {
     db.sync::<SysUser>(SyncMode::Additive)?;
     db.sync::<SysRole>(SyncMode::Additive)?;

@@ -500,6 +500,18 @@ impl<Ctx: Send + Sync + 'static> Server<Ctx> {
         self
     }
 
+    #[cfg(feature = "db")]
+    pub fn use_db(&mut self, url: impl Into<String>) -> &mut Self {
+        self.di.use_db(url);
+        self
+    }
+
+    #[cfg(feature = "db")]
+    pub fn use_db_from_config(&mut self, path: &str) -> &mut Self {
+        self.di.use_db_from_config(path);
+        self
+    }
+
     pub fn use_memory_bus(&mut self) -> &mut Self {
         self.di.use_memory_bus();
         self

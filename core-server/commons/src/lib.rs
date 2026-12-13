@@ -6,6 +6,8 @@ pub mod bus;
 pub mod cache;
 #[cfg(feature = "config")]
 pub mod config;
+#[cfg(feature = "db")]
+pub mod db;
 pub mod di;
 #[cfg(any(feature = "cache-redis", feature = "bus-redis"))]
 mod redis_support;
@@ -32,4 +34,8 @@ pub use cache::RedisCache;
 pub use cache::CacheSettings;
 #[cfg(feature = "config")]
 pub use config::{Config, ConfigError, ConfigLoader, Secret};
+#[cfg(feature = "db")]
+pub use db::{Db, DbOptions, DbSettings, Provider, Session};
+#[cfg(feature = "db")]
+pub use dx;
 pub use di::*;

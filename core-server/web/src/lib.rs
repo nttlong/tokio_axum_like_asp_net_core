@@ -46,7 +46,7 @@ pub use security::{
 };
 pub use server::{Application, BuildError, ContextServer, Group, Server, ServerError};
 pub use unvs_macros::{
-    auth_policy, authorize, controller, dto, injectable, privileges, public, route, routes, upload,
+    api, auth_policy, authorize, controller, dto, injectable, privileges, public, route, routes, upload,
 };
 pub use upload::{
     UploadFile, UploadFileCollection, UploadRequest, UploadScanner, UploadSettings, UploadStats,
@@ -59,7 +59,7 @@ pub mod prelude {
         Identity, Injectable, LocalFile, MemoryFile, NoContent, Privilege, PrivilegeFlags,
         ProblemDetails, RequestContext, RequestContextAccessor, Routes, Server, UploadFile,
         UploadFileCollection, UploadRequest, ValidationErrors, auth_policy, authorize, bind,
-        controller, dto, injectable, privileges, provide, public, route, routes, upload,
+        api, controller, dto, injectable, privileges, provide, public, route, routes, upload,
     };
     pub use std::sync::Arc;
 }

@@ -7,3 +7,4 @@ edition.workspace = true
 unvs = { path = ".." }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
+models = { path = "../models" }

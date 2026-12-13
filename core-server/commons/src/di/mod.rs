@@ -1137,6 +1137,15 @@ pub mod __auto {
         }
     }
 
+    #[cfg(all(feature = "db", feature = "config"))]
+    impl ViaKnown for &Probe<dx::Db> {
+        fn register(&self, builder: &mut GraphBuilder) {
+            builder.auto_with::<dx::Db>(|b| {
+                b.use_db_from_config("db");
+            });
+        }
+    }
+
     pub trait ViaNothing {
         fn register(&self, builder: &mut GraphBuilder);
     }

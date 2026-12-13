@@ -193,6 +193,80 @@ fn type_info(t: &Type) -> syn::Result<(proc_macro2::TokenStream, bool)> {
     }
     Err(syn::Error::new_spanned(t, "unsupported model field type"))
 }
+#[proc_macro_derive(DxRepo)]
+pub fn repo(input: TokenStream) -> TokenStream {
+    let d = parse_macro_input!(input as DeriveInput);
+    derive_repo(d)
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+fn table_model(ty: &Type) -> Option<&Type> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    if segment.ident != "Records" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    match args.args.first() {
+        Some(syn::GenericArgument::Type(model)) if args.args.len() == 1 => Some(model),
+        _ => None,
+    }
+}
+
+fn derive_repo(d: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
+    if !d.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(&d.generics, "a DxRepo cannot be generic"));
+    }
+    let syn::Data::Struct(data) = &d.data else {
+        return Err(syn::Error::new_spanned(&d.ident, "DxRepo goes on a struct"));
+    };
+    let Fields::Named(fields) = &data.fields else {
+        return Err(syn::Error::new_spanned(
+            &d.ident,
+            "DxRepo needs named fields, e.g. `user: Records<User>`",
+        ));
+    };
+    let mut names = Vec::new();
+    let mut models = Vec::new();
+    for field in &fields.named {
+        let Some(model) = table_model(&field.ty) else {
+            return Err(syn::Error::new_spanned(
+                &field.ty,
+                "every DxRepo field must be `Records<Model>`",
+            ));
+        };
+        names.push(field.ident.clone().expect("named field"));
+        models.push(model.clone());
+    }
+    let name = &d.ident;
+    Ok(quote! {
+        impl ::dx::Repo for #name {
+            fn open(db: &::dx::Db, tenant: &::dx::TenantContext) -> Self {
+                Self {
+                    #(#names: ::dx::Records::<#models>::new(db.clone(), tenant.clone()),)*
+                }
+            }
+
+            fn sync(
+                db: &::dx::Db,
+                tenant: &::dx::TenantContext,
+            ) -> impl ::std::future::Future<Output = ::dx::Result<()>> + Send {
+                let db = db.clone();
+                let tenant = tenant.clone();
+                async move {
+                    #(db.sync_in::<#models>(&tenant).await?;)*
+                    Ok(())
+                }
+            }
+        }
+    })
+}
+
 #[proc_macro_derive(DxModel, attributes(dx))]
 pub fn model(input: TokenStream) -> TokenStream {
     let d = parse_macro_input!(input as DeriveInput);
@@ -391,6 +465,10 @@ fn derive_model(d: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             #vis fn update() -> ::dx::UpdateBuilder<Self> {
                 ::dx::UpdateBuilder::new()
             }
+        }
+        impl ::dx::Columns for #name {
+            type Columns = #cols_ident;
+            const COLUMNS: #cols_ident = Self::COL;
         }
     })
 }

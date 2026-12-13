@@ -222,6 +222,18 @@ fn take_config_attr(attrs: &mut Vec<Attribute>) -> syn::Result<Option<String>> {
 }
 
 fn expand_injectable_impl(mut block: ItemImpl, di: &Path) -> syn::Result<TokenStream2> {
+    let generated = injectable_impl_tokens(&mut block, di, false)?;
+    Ok(quote! {
+        #block
+        #generated
+    })
+}
+
+fn injectable_impl_tokens(
+    block: &mut ItemImpl,
+    di: &Path,
+    default_when_missing: bool,
+) -> syn::Result<TokenStream2> {
     if !block.generics.params.is_empty() || block.trait_.is_some() {
         return Err(syn::Error::new_spanned(
             &block.self_ty,
@@ -236,6 +248,22 @@ fn expand_injectable_impl(mut block: ItemImpl, di: &Path) -> syn::Result<TokenSt
         .iter()
         .position(|item| matches!(item, ImplItem::Fn(f) if f.sig.ident == "new"));
     let Some(position) = marked.or(named) else {
+        if default_when_missing {
+            let self_ty = &block.self_ty;
+            return Ok(quote! {
+                impl #di::Injectable for #self_ty {
+                    fn dependencies() -> ::std::vec::Vec<#di::Dependency> {
+                        ::std::vec::Vec::new()
+                    }
+
+                    fn construct(
+                        _: &#di::Resolved<'_>,
+                    ) -> ::std::result::Result<Self, #di::BoxError> {
+                        ::std::result::Result::Ok(<Self as ::std::default::Default>::default())
+                    }
+                }
+            });
+        }
         return Err(syn::Error::new_spanned(
             &block.self_ty,
             "`#[injectable]` on an impl block needs a constructor: `fn new(..) -> Self` or a function marked `#[inject]`",
@@ -295,8 +323,6 @@ fn expand_injectable_impl(mut block: ItemImpl, di: &Path) -> syn::Result<TokenSt
     };
     let self_ty = &block.self_ty;
     Ok(quote! {
-        #block
-
         impl #di::Injectable for #self_ty {
             fn dependencies() -> ::std::vec::Vec<#di::Dependency> {
                 ::std::vec![#(#dependencies),*]
@@ -326,6 +352,10 @@ struct ControllerArgs {
 
 impl Parse for ControllerArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
+        if input.peek(Ident) && input.peek2(Token![=]) && input.fork().parse::<Ident>()? == "path" {
+            input.parse::<Ident>()?;
+            input.parse::<Token![=]>()?;
+        }
         let prefix: LitStr = if input.peek(LitStr) {
             input.parse()?
         } else {
@@ -405,8 +435,7 @@ pub fn controller(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-fn expand_controller(args: ControllerArgs, mut item: ItemStruct) -> syn::Result<TokenStream2> {
-    let prefix = args.prefix;
+fn validate_prefix(prefix: &LitStr) -> syn::Result<()> {
     let value = prefix.value();
     if !(value.is_empty() || value.starts_with('/')) {
         return Err(syn::Error::new(
@@ -420,10 +449,20 @@ fn expand_controller(args: ControllerArgs, mut item: ItemStruct) -> syn::Result<
             "controller prefixes cannot contain path parameters; declare them in `#[route(path = ...)]`",
         ));
     }
-    let (policies, mut consumed) = take_policies(&mut item)?;
+    Ok(())
+}
+
+struct ControllerAccess {
+    policies: Vec<Type>,
+    public: bool,
+    consumed: Vec<Attribute>,
+}
+
+fn take_controller_access(attrs: &mut Vec<Attribute>, span: Span) -> syn::Result<ControllerAccess> {
+    let (policies, mut consumed) = take_policies(attrs)?;
     let mut public = false;
     let mut public_errors = Errors::default();
-    item.attrs.retain(|a| {
+    attrs.retain(|a| {
         if attr_is(a, "public") {
             if public {
                 public_errors.push(syn::Error::new_spanned(a, "`#[public]` is applied more than once"));
@@ -439,20 +478,28 @@ fn expand_controller(args: ControllerArgs, mut item: ItemStruct) -> syn::Result<
     });
     if public && !policies.is_empty() {
         public_errors.push(syn::Error::new(
-            item.ident.span(),
+            span,
             "a `#[public]` controller cannot also declare `#[authorize(...)]`; remove one of them",
         ));
     }
     public_errors.finish()?;
-    let markers = consumed_markers(&consumed);
-    let di: Path = syn::parse_quote!(::unvs::di);
-    let (item, generated) = expand_injectable(item, &di, "controller")?;
-    let name = &item.ident;
-    let resource = args
-        .resource
-        .map_or_else(|| default_resource(name), |lit| lit.value());
-    let (security, checks) = policy_tokens(name, &policies);
-    let (public_item, public_check) = if public {
+    Ok(ControllerAccess {
+        policies,
+        public,
+        consumed,
+    })
+}
+
+fn controller_tokens(
+    name: &Ident,
+    prefix: &LitStr,
+    resource: Option<LitStr>,
+    access: &ControllerAccess,
+) -> TokenStream2 {
+    let markers = consumed_markers(&access.consumed);
+    let resource = resource.map_or_else(|| default_resource(name), |lit| lit.value());
+    let (security, checks) = policy_tokens(name, &access.policies);
+    let (public_item, public_check) = if access.public {
         (
             quote! { const PUBLIC: bool = true; },
             quote! {
@@ -468,10 +515,7 @@ fn expand_controller(args: ControllerArgs, mut item: ItemStruct) -> syn::Result<
     } else {
         (quote! {}, quote! {})
     };
-    Ok(quote! {
-        #item
-        #generated
-
+    quote! {
         impl ::unvs::web::Controller for #name {
             const NAME: &'static str = ::core::stringify!(#name);
             const PREFIX: &'static str = #prefix;
@@ -483,7 +527,55 @@ fn expand_controller(args: ControllerArgs, mut item: ItemStruct) -> syn::Result<
         #checks
         #public_check
         #markers
+    }
+}
+
+fn expand_controller(args: ControllerArgs, mut item: ItemStruct) -> syn::Result<TokenStream2> {
+    validate_prefix(&args.prefix)?;
+    let access = take_controller_access(&mut item.attrs, item.ident.span())?;
+    let di: Path = syn::parse_quote!(::unvs::di);
+    let (item, generated) = expand_injectable(item, &di, "controller")?;
+    let controller = controller_tokens(&item.ident, &args.prefix, args.resource, &access);
+    Ok(quote! {
+        #item
+        #generated
+        #controller
     })
+}
+
+fn expand_controller_impl(args: ControllerArgs, mut block: ItemImpl) -> syn::Result<TokenStream2> {
+    validate_prefix(&args.prefix)?;
+    let name = match &*block.self_ty {
+        Type::Path(path) if path.qself.is_none() => path.path.segments.last().map(|s| s.ident.clone()),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        syn::Error::new_spanned(&block.self_ty, "`#[controller]` goes on `impl YourController { .. }`")
+    })?;
+    let access = take_controller_access(&mut block.attrs, name.span())?;
+    let di: Path = syn::parse_quote!(::unvs::di);
+    let injectable = injectable_impl_tokens(&mut block, &di, true)?;
+    let routes = expand_routes(TokenStream2::new(), block)?;
+    let controller = controller_tokens(&name, &args.prefix, args.resource, &access);
+    Ok(quote! {
+        #routes
+        #injectable
+        #controller
+    })
+}
+
+#[proc_macro_attribute]
+pub fn api(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if is_consumed_marker(&attr) {
+        return item;
+    }
+    let item = TokenStream2::from(item);
+    let error = syn::Error::new(
+        Span::call_site(),
+        "`#[api]` declares an endpoint; put it on a method inside `#[route(\"/prefix\")] impl Type { .. }`",
+    )
+    .to_compile_error();
+    quote! { #error #item }.into()
 }
 
 #[proc_macro_attribute]
@@ -491,10 +583,17 @@ pub fn route(attr: TokenStream, item: TokenStream) -> TokenStream {
     if is_consumed_marker(&attr) {
         return item;
     }
+    if let Ok(syn::Item::Impl(block)) = syn::parse::<syn::Item>(item.clone()) {
+        let args = syn::parse_macro_input!(attr as ControllerArgs);
+        return match expand_controller_impl(args, block) {
+            Ok(tokens) => tokens.into(),
+            Err(error) => error.to_compile_error().into(),
+        };
+    }
     let item = TokenStream2::from(item);
     let error = syn::Error::new(
         Span::call_site(),
-        "`#[route]` declares a controller method; put it on a method inside an impl block marked `#[routes]`",
+        "`#[route]` declares a route method; put it on a method inside `#[route(\"/prefix\")] impl Type { .. }` or inside an impl block marked `#[routes]`",
     )
     .to_compile_error();
     quote! { #error #item }.into()
@@ -841,7 +940,7 @@ fn expand_routes(attr: TokenStream2, mut item: ItemImpl) -> syn::Result<TokenStr
                 public_attrs.push(a.clone());
                 consumed_here.push(a.clone());
                 false
-            } else if a.path().is_ident("route") {
+            } else if a.path().is_ident("route") || a.path().is_ident("api") {
                 found.push(a.clone());
                 consumed_here.push(a.clone());
                 false
@@ -1674,10 +1773,10 @@ fn attr_is(attr: &Attribute, name: &str) -> bool {
     attr.path().segments.last().is_some_and(|s| s.ident == name)
 }
 
-fn take_policies(item: &mut ItemStruct) -> syn::Result<(Vec<Type>, Vec<Attribute>)> {
+fn take_policies(attrs: &mut Vec<Attribute>) -> syn::Result<(Vec<Type>, Vec<Attribute>)> {
     let mut errors = Errors::default();
     let mut found = Vec::new();
-    item.attrs.retain(|attr| {
+    attrs.retain(|attr| {
         if attr_is(attr, "authorize") {
             found.push(attr.clone());
             false
