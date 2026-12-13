@@ -100,7 +100,7 @@ fn main() -> dx::Result<()> {
 
 `select` returns model instances, `first` returns an optional model, and `count` counts the filtered rows before pagination. An explicit order with a unique tie-breaker such as the primary key makes paging deterministic for a fixed set of rows. Updates and deletes return the number of affected rows. Include an explicit filter for the intended rows because the tenant predicate alone can match every row for that tenant.
 
-Use the LINQ builder for single-table queries that return model fields. For joins, aggregates, custom projections, or portable Unicode text search, use the `dx_query!` path described below. LINQ `.contains(...)` uses dialect-specific matching. LINQ partial updates write the specified columns directly, so use `model_ops::update` to change text used by normalized macro queries.
+Use the LINQ builder for single-table queries. For column projections, concatenation and casts, see [section 5](#5-repositories-and-multi-tenancy-async). For joins, aggregates, or portable Unicode text search, use the `dx_query!` path described below. LINQ `.contains(...)` uses dialect-specific matching. LINQ partial updates write the specified columns directly, so use `model_ops::update` to change text used by normalized macro queries.
 
 ## 4. Connect to PostgreSQL or SQL Server
 
@@ -162,6 +162,273 @@ fn mssql_employees()
 ```
 
 SQL Server runs the LINQ-generated command through `query`, which returns maps keyed by column name. Use `<Employee as dx::FromRow>::from_row(&row)?` to decode a full model row. Configure the server certificate and client trust for your SQL Server environment.
+
+## 5. Repositories and multi-tenancy (async)
+
+Most application code does not need the per-engine APIs shown above. The async `Db` facade picks the engine from the connection URL. Repositories give business code one query API that works the same for every tenancy mode and every backend.
+
+If you know Diesel, the query methods below use the same names where Diesel has an equivalent. See the [Diesel comparison](#diesel-comparison) at the end of this section.
+
+### 5.1 Connect
+
+```rust
+use dx::Db;
+
+let db = Db::connect("postgres://user:password@localhost:5432/app_db").await?;
+```
+
+| URL scheme | Backend |
+|---|---|
+| `sqlite::memory:`, `sqlite:app.sqlite3` | SQLite |
+| `postgres://`, `postgresql://` | PostgreSQL |
+| `mssql://`, `sqlserver://` | SQL Server |
+
+Changing the backend means changing only the URL. Business code is unchanged.
+
+### 5.2 Declare models and a repository
+
+A repository is a struct whose fields are `Records<Model>`. `#[derive(DxRepo)]` generates the code that opens every table for one tenant and creates the tables when needed.
+
+```rust
+use dx::{DxModel, DxRepo, Records};
+
+#[derive(Debug, Clone, DxModel)]
+#[dx(table = "users")]
+pub struct User {
+    #[dx(primary_key, generated)]
+    pub id: i64,
+    #[dx(tenant_key, length = 50)]
+    pub tenant: String,
+    #[dx(length = 50)]
+    pub first: String,
+    #[dx(length = 50)]
+    pub last_name: String,
+    pub age: i64,
+    #[dx(length = 20)]
+    pub department: String,
+}
+
+#[derive(DxRepo)]
+pub struct AppRepo {
+    pub user: Records<User>,
+}
+```
+
+Diesel declares a table with `table!` and creates it with SQL migrations. In DX the struct is the table definition, and DX creates or extends the table on the first use of each tenant (additive sync only).
+
+### 5.3 Choose a tenancy mode and get a repository
+
+Create one `Tenants` value at startup and share it. Then ask it for a repository per tenant:
+
+```rust
+use dx::{Tenancy, Tenants};
+
+let tenants = Tenants::new(db, Tenancy::Schema)?;
+
+let repo = tenants.repo::<AppRepo>("acme").await?;
+let user = repo.user.first(|u| u.first.eq("Anna")).await?;
+```
+
+| `Tenancy` | Config text | Isolation | Notes |
+|---|---|---|---|
+| `None` | `none`, `single` | One tenant | The tenant key column is stored as an empty string. |
+| `Field` | `field`, `shared` | Shared database and tables, rows separated by the `#[dx(tenant_key)]` column | DX fills the tenant column on insert and adds the tenant filter to every query, update and delete. |
+| `Schema` | `schema`, `bridge` | One schema per tenant, named after the tenant | PostgreSQL and SQL Server only. SQLite returns `Error::Unsupported`. |
+| `Database` | `database`, `silo` | One database per tenant | Not implemented: `Tenants::new` returns `Error::Unsupported`. |
+
+`Tenancy` implements `FromStr`, so it can be read from configuration: `"bridge".parse::<Tenancy>()?`.
+
+Switching between `None`, `Field` and `Schema` changes only the `Tenancy` value. The query code does not change.
+
+`tenants.repo::<R>(tenant)` returns `Arc<R>`. There is exactly one instance per repository type and tenant. The first call for a tenant creates the schema or tables. When concurrent requests ask for a new tenant at the same time, only one of them runs the setup and the others wait for it and receive the same instance. Call `tenants.forget(tenant)` to drop the cached instances of a tenant.
+
+DX trusts the tenant string. Take it from the authenticated identity, not from user input.
+
+### 5.4 Filter
+
+Write conditions in a closure that receives the model's columns. As in Diesel, comparisons are methods, because Rust's `==` must return `bool` and cannot be translated to SQL.
+
+```rust
+let users = repo
+    .user
+    .filter(|u| {
+        u.first.eq("Anna")
+            .or(u.first.eq("Bob"))
+            .and(u.age.gt(20))
+            .and(u.department.is_in(["A", "B"]))
+    })
+    .to_list()
+    .await?;
+```
+
+```sql
+WHERE ((first = 'Anna' OR first = 'Bob') AND age > 20) AND department IN ('A', 'B')
+```
+
+Each `.and(...)` or `.or(...)` wraps everything before it in parentheses, so `a.or(b).and(c)` means `(a OR b) AND c`. Nest the call to group differently: `a.or(b.and(c))`. Several `.filter(...)` calls are combined with `AND`.
+
+| Operation | DX | Diesel |
+|---|---|---|
+| Equal, not equal | `eq`, `ne` | `eq`, `ne` |
+| Greater, greater or equal | `gt`, `gte` | `gt`, `ge` |
+| Less, less or equal | `lt`, `lte` | `lt`, `le` |
+| In a list | `is_in([..])` | `eq_any([..])` |
+| Null checks | `is_null()`, `is_not_null()` | `is_null()`, `is_not_null()` |
+| Pattern | `like("a%")` | `like("a%")` |
+| Case-insensitive substring | `contains("abc")` | `ilike("%abc%")` (PostgreSQL only) |
+| Combine | `and`, `or`, `not` | `and`, `or`, `not(..)` |
+
+`contains` escapes `%`, `_` and `\` and works on every backend.
+
+### 5.5 Order, page, read
+
+```rust
+let page = repo
+    .user
+    .filter(|u| u.age.gte(18))
+    .order_by(|u| u.last_name.asc())
+    .order_by(|u| u.id.asc())
+    .skip(20)
+    .take(10)
+    .to_list()
+    .await?;
+
+let first = repo.user.filter(|u| u.age.gte(18)).first().await?;
+let total = repo.user.filter(|u| u.age.gte(18)).count().await?;
+let everyone = repo.user.to_list().await?;
+```
+
+| DX | Diesel |
+|---|---|
+| `.order_by(\|u\| u.x.asc())`, called again for each further key | `.order(x.asc())`, then `.then_order_by(..)` |
+| `.skip(n)` / `.take(n)` | `.offset(n)` / `.limit(n)` |
+| `.to_list().await` | `.load(&mut conn)` |
+| `.first().await` returns `Option<M>` | `.first(&mut conn).optional()` |
+| `.count().await` | `.count().get_result(&mut conn)` |
+
+### 5.6 Write
+
+```rust
+let id = repo.user.insert(&user).await?;
+let ids = repo.user.insert_many(&[a, b]).await?;
+
+let changed = repo
+    .user
+    .update(|u| u.id.eq(id), |u| vec![u.age.set(31), u.department.set("B")])
+    .await?;
+
+let removed = repo.user.delete(|u| u.age.lt(18)).await?;
+```
+
+| DX | Diesel |
+|---|---|
+| `repo.user.insert(&row)` | `insert_into(users).values(&row)` |
+| `repo.user.update(\|u\| filter, \|u\| vec![u.x.set(v)])` | `update(users.filter(..)).set(x.eq(v))` |
+| `repo.user.delete(\|u\| filter)` | `delete(users.filter(..))` |
+
+`insert_many` runs in one transaction. Updates and deletes require a filter and return the number of affected rows. Under `Field` tenancy they only touch the current tenant's rows.
+
+### 5.7 Select columns and expressions
+
+`.select(...)` returns only the chosen columns, like Diesel's `.select(..)`. Pass one column or expression, or a tuple of up to six.
+
+```rust
+let names: Vec<String> = repo.user.select(|u| u.first).await?;
+
+let rows: Vec<(i64, String, i64)> = repo
+    .user
+    .filter(|u| u.age.gt(20))
+    .select(|u| (u.id, u.last_name, u.age))
+    .await?;
+```
+
+### 5.8 Concatenate text (same as Diesel)
+
+`.concat(...)` works as in Diesel. The result can be filtered, ordered and selected, and it is evaluated in SQL.
+
+```rust
+let names: Vec<String> = repo
+    .user
+    .filter(|u| u.first.concat(" ").concat(u.last_name).ilike("%jonny%"))
+    .order_by(|u| u.last_name.concat(u.first).asc())
+    .select(|u| u.first.concat(" ").concat(u.last_name))
+    .await?;
+```
+
+`concat` accepts text columns (`String` or `Option<String>`), string literals, `String` values and other text expressions. A `NULL` column counts as an empty string.
+
+Text expressions support `eq`, `ne`, `is_in`, `contains`, `starts_with`, `like`, `ilike`, `asc` and `desc`.
+
+| Backend | `u.first.concat(" ").concat(u.last_name)` |
+|---|---|
+| PostgreSQL, SQLite | `(COALESCE("first", '') \|\| ' ' \|\| COALESCE("last_name", ''))` |
+| SQL Server | `CONCAT([first], N' ', [last_name])` |
+
+### 5.9 Computed columns
+
+To reuse an expression, declare it once on the model. It then behaves like a read-only text column. Diesel has no equivalent; there you would write a helper function that returns the expression.
+
+```rust
+#[derive(Debug, Clone, DxModel)]
+#[dx(table = "users")]
+#[dx(computed(full_name = concat(first, " ", last_name)))]
+pub struct User { /* fields as above */ }
+
+let found = repo
+    .user
+    .filter(|u| u.full_name.contains("jonny"))
+    .order_by(|u| u.full_name.asc())
+    .select(|u| u.full_name)
+    .await?;
+```
+
+The macro checks at compile time that every name in `concat(...)` is a `String` field of the model. Computed columns cannot be inserted or updated, and they do not create a database column. `computed(...)` does not support casts yet; use an inline `cast` for number columns.
+
+### 5.10 Cast to text (same as Diesel)
+
+`.cast::<Text>()` works as in Diesel. `.to_text()` is a shorthand for it.
+
+```rust
+use dx::sql_types::Text;
+
+let labels: Vec<String> = repo
+    .user
+    .filter(|u| u.first.concat(" - ").concat(u.age.cast::<Text>()).eq("Bob - 25"))
+    .select(|u| u.first.concat(" #").concat(u.age.to_text()))
+    .await?;
+```
+
+| Backend | `u.age.cast::<Text>()` |
+|---|---|
+| PostgreSQL, SQLite | `CAST("age" AS TEXT)` |
+| SQL Server | `CAST([age] AS NVARCHAR(4000))` |
+
+As in Diesel, only allowed casts compile. Columns of type `i64`, `i32`, `i16`, `i8`, `bool` and `String`, and their `Option<..>` forms, can be cast to `Text`. Casting `Vec<u8>` is a compile error. A `bool` becomes `true`/`false` on PostgreSQL and `1`/`0` on SQLite and SQL Server, so avoid text comparisons on cast booleans.
+
+### 5.11 Limits
+
+- Text expressions are not indexed. A filter on `concat` or `cast` scans the table, which matters for large tables.
+- Repositories cover single-table queries. Use `dx_query!` for joins, aggregates and grouped results.
+
+### Diesel comparison
+
+| Task | Diesel | DX |
+|---|---|---|
+| Table definition | `table!` plus SQL migrations | `#[derive(DxModel)]`, additive sync on first use |
+| Filter | `users.filter(name.eq("a"))` | `repo.user.filter(\|u\| u.name.eq("a"))` |
+| In a list | `name.eq_any(["a", "b"])` | `u.name.is_in(["a", "b"])` |
+| Order | `.order(name.asc())` | `.order_by(\|u\| u.name.asc())` |
+| Page | `.offset(20).limit(10)` | `.skip(20).take(10)` |
+| Load all | `.load::<User>(&mut conn)` | `.to_list().await` |
+| Select columns | `.select((id, name))` | `.select(\|u\| (u.id, u.name))` |
+| Concatenate | `first.concat(" ").concat(last)` | `u.first.concat(" ").concat(u.last)` |
+| Cast | `age.cast::<Text>()` | `u.age.cast::<Text>()` |
+| Insert | `insert_into(users).values(&u)` | `repo.user.insert(&u)` |
+| Update | `update(users.filter(..)).set(age.eq(3))` | `repo.user.update(\|u\| .., \|u\| vec![u.age.set(3)])` |
+| Delete | `delete(users.filter(..))` | `repo.user.delete(\|u\| ..)` |
+| Async | Separate `diesel-async` crate | Built in |
+| SQL Server | Not supported | Supported |
+| Multi-tenancy | Manual filters or `search_path` | `Tenants` with `Field`, `Schema` or `None` |
 
 ## Workspace checks
 

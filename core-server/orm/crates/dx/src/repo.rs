@@ -73,6 +73,14 @@ where
         self.all().count().await
     }
 
+    pub async fn select<P>(&self, pick: impl FnOnce(M::Columns) -> P) -> Result<Vec<P::Output>>
+    where
+        P: Project<M> + Send + 'static,
+        P::Output: Send + 'static,
+    {
+        self.all().select(pick).await
+    }
+
     pub async fn insert(&self, item: &M) -> Result<i64> {
         let item = item.clone();
         self.db
@@ -152,6 +160,19 @@ where
         self.table
             .db
             .run_in(&self.table.tenant, move |s| s.select(&builder))
+            .await
+    }
+
+    pub async fn select<P>(self, pick: impl FnOnce(M::Columns) -> P) -> Result<Vec<P::Output>>
+    where
+        P: Project<M> + Send + 'static,
+        P::Output: Send + 'static,
+    {
+        let projection = pick(M::COLUMNS);
+        let builder = self.builder;
+        self.table
+            .db
+            .run_in(&self.table.tenant, move |s| s.project(&builder, &projection))
             .await
     }
 

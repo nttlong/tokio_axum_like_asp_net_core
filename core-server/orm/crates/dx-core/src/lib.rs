@@ -3,7 +3,7 @@ pub mod db_error;
 pub mod linq;
 pub mod tenant;
 pub use db_error::{DbError, DbErrorType};
-pub use linq::{Col, Expr, FromRow, FromRowValue, IntoColValue, OrderBy, QueryBuilder, Set, TextCol, UpdateBuilder};
+pub use linq::{sql_types, CastTarget, CastsTo, Col, Computed, Expr, FromRow, FromRowValue, IntoColValue, IntoText, Operand, OrderBy, Part, Piece, Project, QueryBuilder, Set, TextCol, TextExpr, UpdateBuilder};
 use serde::{Deserialize, Serialize};
 pub use tenant::{SchemaTenant, TenantRegistry, schema_name, tenant_table};
 use std::sync::{Arc, OnceLock, RwLock};

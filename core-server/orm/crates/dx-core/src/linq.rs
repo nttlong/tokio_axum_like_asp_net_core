@@ -186,33 +186,33 @@ impl<M, T> Col<M, T> {
     }
 
     pub fn eq(self, val: impl IntoColValue<T>) -> Expr<M> {
-        Expr::cmp(self.column, CmpOp::Eq, val.into_col_value())
+        Expr::cmp(Operand::Col(self.column), CmpOp::Eq, val.into_col_value())
     }
 
     pub fn ne(self, val: impl IntoColValue<T>) -> Expr<M> {
-        Expr::cmp(self.column, CmpOp::Ne, val.into_col_value())
+        Expr::cmp(Operand::Col(self.column), CmpOp::Ne, val.into_col_value())
     }
 
     pub fn gt(self, val: impl IntoColValue<T>) -> Expr<M> {
-        Expr::cmp(self.column, CmpOp::Gt, val.into_col_value())
+        Expr::cmp(Operand::Col(self.column), CmpOp::Gt, val.into_col_value())
     }
 
     pub fn gte(self, val: impl IntoColValue<T>) -> Expr<M> {
-        Expr::cmp(self.column, CmpOp::Gte, val.into_col_value())
+        Expr::cmp(Operand::Col(self.column), CmpOp::Gte, val.into_col_value())
     }
 
     pub fn lt(self, val: impl IntoColValue<T>) -> Expr<M> {
-        Expr::cmp(self.column, CmpOp::Lt, val.into_col_value())
+        Expr::cmp(Operand::Col(self.column), CmpOp::Lt, val.into_col_value())
     }
 
     pub fn lte(self, val: impl IntoColValue<T>) -> Expr<M> {
-        Expr::cmp(self.column, CmpOp::Lte, val.into_col_value())
+        Expr::cmp(Operand::Col(self.column), CmpOp::Lte, val.into_col_value())
     }
 
     pub fn is_in<V: IntoColValue<T>>(self, vals: impl IntoIterator<Item = V>) -> Expr<M> {
         Expr {
             node: ExprNode::In(
-                self.column,
+                Operand::Col(self.column),
                 vals.into_iter().map(IntoColValue::into_col_value).collect(),
             ),
             _marker: PhantomData,
@@ -221,21 +221,21 @@ impl<M, T> Col<M, T> {
 
     pub fn is_null(self) -> Expr<M> {
         Expr {
-            node: ExprNode::IsNull(self.column),
+            node: ExprNode::IsNull(Operand::Col(self.column)),
             _marker: PhantomData,
         }
     }
 
     pub fn is_not_null(self) -> Expr<M> {
         Expr {
-            node: ExprNode::IsNotNull(self.column),
+            node: ExprNode::IsNotNull(Operand::Col(self.column)),
             _marker: PhantomData,
         }
     }
 
     pub fn asc(self) -> OrderBy<M> {
         OrderBy {
-            column: self.column,
+            column: Operand::Col(self.column),
             direction: Direction::Asc,
             _marker: PhantomData,
         }
@@ -243,7 +243,7 @@ impl<M, T> Col<M, T> {
 
     pub fn desc(self) -> OrderBy<M> {
         OrderBy {
-            column: self.column,
+            column: Operand::Col(self.column),
             direction: Direction::Desc,
             _marker: PhantomData,
         }
@@ -258,26 +258,438 @@ impl<M, T> Col<M, T> {
     }
 }
 
+fn contains_pattern(needle: &str) -> String {
+    let escaped = needle
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
 impl<M, T: TextCol> Col<M, T> {
-    /// Case-insensitive substring match (`LOWER(col) LIKE LOWER(?)`).
     pub fn contains(self, needle: &str) -> Expr<M> {
-        let escaped = needle
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
         Expr {
-            node: ExprNode::ILike(self.column, format!("%{escaped}%")),
+            node: ExprNode::ILike(Operand::Col(self.column), contains_pattern(needle)),
             _marker: PhantomData,
         }
     }
 
     pub fn like(self, pattern: &str) -> Expr<M> {
         Expr {
-            node: ExprNode::Like(self.column, pattern.to_string()),
+            node: ExprNode::Like(Operand::Col(self.column), pattern.to_string()),
             _marker: PhantomData,
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Col(&'static str),
+    Lit(&'static str),
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum Piece {
+    Col(&'static str),
+    Cast(&'static str),
+    Lit(std::borrow::Cow<'static, str>),
+}
+
+pub mod sql_types {
+    pub struct Text;
+}
+
+pub trait CastsTo<ST> {}
+
+macro_rules! casts_to_text {
+    ($($t:ty),*) => {
+        $(
+            impl CastsTo<sql_types::Text> for $t {}
+            impl CastsTo<sql_types::Text> for Option<$t> {}
+        )*
+    };
+}
+
+casts_to_text!(i64, i32, i16, i8, bool, String);
+
+pub trait CastTarget {
+    type Output<M>;
+
+    #[doc(hidden)]
+    fn cast_column<M>(column: &'static str) -> Self::Output<M>;
+}
+
+impl CastTarget for sql_types::Text {
+    type Output<M> = TextExpr<M>;
+
+    fn cast_column<M>(column: &'static str) -> TextExpr<M> {
+        TextExpr::from_pieces(vec![Piece::Cast(column)])
+    }
+}
+
+impl<M, T> Col<M, T> {
+    pub fn cast<ST: CastTarget>(self) -> ST::Output<M>
+    where
+        T: CastsTo<ST>,
+    {
+        ST::cast_column(self.column)
+    }
+
+    pub fn to_text(self) -> TextExpr<M>
+    where
+        T: CastsTo<sql_types::Text>,
+    {
+        self.cast::<sql_types::Text>()
+    }
+}
+
+fn push_cast_text(buf: &mut String, d: Dialect, col: &str) {
+    buf.push_str("CAST(");
+    push_quoted(buf, d, col);
+    buf.push_str(match d {
+        Dialect::Mssql => " AS NVARCHAR(4000))",
+        Dialect::Sqlite | Dialect::Postgres => " AS TEXT)",
+    });
+}
+
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum Operand {
+    Col(&'static str),
+    Concat(std::sync::Arc<[Piece]>),
+}
+
+fn static_pieces(parts: &'static [Part]) -> Vec<Piece> {
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Col(col) => Piece::Col(col),
+            Part::Lit(text) => Piece::Lit(std::borrow::Cow::Borrowed(text)),
+        })
+        .collect()
+}
+
+fn push_literal(buf: &mut String, d: Dialect, text: &str) {
+    if d == Dialect::Mssql {
+        buf.push('N');
+    }
+    buf.push('\'');
+    buf.push_str(&text.replace('\'', "''"));
+    buf.push('\'');
+}
+
+impl Operand {
+    fn write(&self, buf: &mut String, d: Dialect) {
+        match self {
+            Operand::Col(col) => push_quoted(buf, d, col),
+            Operand::Concat(parts) => match d {
+                Dialect::Mssql => {
+                    buf.push_str("CONCAT(");
+                    for (i, part) in parts.iter().enumerate() {
+                        if i > 0 {
+                            buf.push_str(", ");
+                        }
+                        match part {
+                            Piece::Col(col) => push_quoted(buf, d, col),
+                            Piece::Cast(col) => push_cast_text(buf, d, col),
+                            Piece::Lit(text) => push_literal(buf, d, text),
+                        }
+                    }
+                    if parts.len() < 2 {
+                        buf.push_str(", N''");
+                    }
+                    buf.push(')');
+                }
+                Dialect::Sqlite | Dialect::Postgres => {
+                    buf.push('(');
+                    if parts.is_empty() {
+                        buf.push_str("''");
+                    }
+                    for (i, part) in parts.iter().enumerate() {
+                        if i > 0 {
+                            buf.push_str(" || ");
+                        }
+                        match part {
+                            Piece::Col(col) => {
+                                buf.push_str("COALESCE(");
+                                push_quoted(buf, d, col);
+                                buf.push_str(", '')");
+                            }
+                            Piece::Cast(col) => {
+                                buf.push_str("COALESCE(");
+                                push_cast_text(buf, d, col);
+                                buf.push_str(", '')");
+                            }
+                            Piece::Lit(text) => push_literal(buf, d, text),
+                        }
+                    }
+                    buf.push(')');
+                }
+            },
+        }
+    }
+}
+
+pub struct Computed<M> {
+    parts: &'static [Part],
+    _marker: PhantomData<fn() -> M>,
+}
+
+impl<M> std::fmt::Debug for Computed<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Computed").field("parts", &self.parts).finish()
+    }
+}
+
+impl<M> Clone for Computed<M> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<M> Copy for Computed<M> {}
+
+impl<M> Computed<M> {
+    pub const fn from_parts(parts: &'static [Part]) -> Self {
+        Self {
+            parts,
+            _marker: PhantomData,
+        }
+    }
+
+    pub const fn parts(self) -> &'static [Part] {
+        self.parts
+    }
+
+    fn operand(self) -> Operand {
+        Operand::Concat(static_pieces(self.parts).into())
+    }
+
+    pub fn concat(self, other: impl IntoText<M>) -> TextExpr<M> {
+        TextExpr::from_pieces(static_pieces(self.parts)).concat(other)
+    }
+}
+
+pub struct TextExpr<M> {
+    pieces: Vec<Piece>,
+    _marker: PhantomData<fn() -> M>,
+}
+
+impl<M> std::fmt::Debug for TextExpr<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextExpr").field("pieces", &self.pieces).finish()
+    }
+}
+
+impl<M> Clone for TextExpr<M> {
+    fn clone(&self) -> Self {
+        Self {
+            pieces: self.pieces.clone(),
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<M> TextExpr<M> {
+    fn from_pieces(pieces: Vec<Piece>) -> Self {
+        Self {
+            pieces,
+            _marker: PhantomData,
+        }
+    }
+
+    fn operand(self) -> Operand {
+        Operand::Concat(self.pieces.into())
+    }
+
+    pub fn concat(mut self, other: impl IntoText<M>) -> TextExpr<M> {
+        other.push_pieces(&mut self.pieces);
+        self
+    }
+}
+
+pub trait IntoText<M> {
+    #[doc(hidden)]
+    fn push_pieces(self, out: &mut Vec<Piece>);
+}
+
+impl<M> IntoText<M> for &str {
+    fn push_pieces(self, out: &mut Vec<Piece>) {
+        out.push(Piece::Lit(std::borrow::Cow::Owned(self.to_owned())));
+    }
+}
+
+impl<M> IntoText<M> for String {
+    fn push_pieces(self, out: &mut Vec<Piece>) {
+        out.push(Piece::Lit(std::borrow::Cow::Owned(self)));
+    }
+}
+
+impl<M> IntoText<M> for &String {
+    fn push_pieces(self, out: &mut Vec<Piece>) {
+        out.push(Piece::Lit(std::borrow::Cow::Owned(self.clone())));
+    }
+}
+
+impl<M, T: TextCol> IntoText<M> for Col<M, T> {
+    fn push_pieces(self, out: &mut Vec<Piece>) {
+        out.push(Piece::Col(self.column));
+    }
+}
+
+impl<M> IntoText<M> for Computed<M> {
+    fn push_pieces(self, out: &mut Vec<Piece>) {
+        out.extend(static_pieces(self.parts));
+    }
+}
+
+impl<M> IntoText<M> for TextExpr<M> {
+    fn push_pieces(self, out: &mut Vec<Piece>) {
+        out.extend(self.pieces);
+    }
+}
+
+impl<M, T: TextCol> Col<M, T> {
+    pub fn concat(self, other: impl IntoText<M>) -> TextExpr<M> {
+        TextExpr::from_pieces(vec![Piece::Col(self.column)]).concat(other)
+    }
+}
+
+macro_rules! text_methods {
+    ($ty:ident) => {
+        impl<M> $ty<M> {
+            pub fn eq(self, val: impl IntoColValue<String>) -> Expr<M> {
+                Expr::cmp(self.operand(), CmpOp::Eq, val.into_col_value())
+            }
+
+            pub fn ne(self, val: impl IntoColValue<String>) -> Expr<M> {
+                Expr::cmp(self.operand(), CmpOp::Ne, val.into_col_value())
+            }
+
+            pub fn is_in<V: IntoColValue<String>>(self, vals: impl IntoIterator<Item = V>) -> Expr<M> {
+                Expr {
+                    node: ExprNode::In(
+                        self.operand(),
+                        vals.into_iter().map(IntoColValue::into_col_value).collect(),
+                    ),
+                    _marker: PhantomData,
+                }
+            }
+
+            pub fn contains(self, needle: &str) -> Expr<M> {
+                Expr {
+                    node: ExprNode::ILike(self.operand(), contains_pattern(needle)),
+                    _marker: PhantomData,
+                }
+            }
+
+            pub fn starts_with(self, prefix: &str) -> Expr<M> {
+                let pattern = contains_pattern(prefix);
+                Expr {
+                    node: ExprNode::ILike(self.operand(), pattern[1..].to_string()),
+                    _marker: PhantomData,
+                }
+            }
+
+            pub fn like(self, pattern: &str) -> Expr<M> {
+                Expr {
+                    node: ExprNode::Like(self.operand(), pattern.to_string()),
+                    _marker: PhantomData,
+                }
+            }
+
+            pub fn ilike(self, pattern: &str) -> Expr<M> {
+                Expr {
+                    node: ExprNode::ILike(self.operand(), pattern.to_string()),
+                    _marker: PhantomData,
+                }
+            }
+
+            pub fn asc(self) -> OrderBy<M> {
+                OrderBy {
+                    column: self.operand(),
+                    direction: Direction::Asc,
+                    _marker: PhantomData,
+                }
+            }
+
+            pub fn desc(self) -> OrderBy<M> {
+                OrderBy {
+                    column: self.operand(),
+                    direction: Direction::Desc,
+                    _marker: PhantomData,
+                }
+            }
+        }
+
+        impl<M> Project<M> for $ty<M> {
+            type Output = String;
+
+            fn operands(&self, out: &mut Vec<Operand>) {
+                out.push(self.clone().operand());
+            }
+
+            fn decode(row: &BTreeMap<String, Value>, at: &mut usize) -> Result<String> {
+                String::from_row_value(projected(row, at), "projection")
+            }
+        }
+    };
+}
+
+text_methods!(Computed);
+text_methods!(TextExpr);
+
+pub trait Project<M> {
+    type Output;
+
+    #[doc(hidden)]
+    fn operands(&self, out: &mut Vec<Operand>);
+
+    #[doc(hidden)]
+    fn decode(row: &BTreeMap<String, Value>, at: &mut usize) -> Result<Self::Output>;
+}
+
+fn projected<'a>(row: &'a BTreeMap<String, Value>, at: &mut usize) -> Option<&'a Value> {
+    let value = row.get(&format!("c{at}"));
+    *at += 1;
+    value
+}
+
+impl<M, T: FromRowValue> Project<M> for Col<M, T> {
+    type Output = T;
+
+    fn operands(&self, out: &mut Vec<Operand>) {
+        out.push(Operand::Col(self.column));
+    }
+
+    fn decode(row: &BTreeMap<String, Value>, at: &mut usize) -> Result<T> {
+        T::from_row_value(projected(row, at), "projection")
+    }
+}
+
+macro_rules! project_tuple {
+    ($($name:ident),+) => {
+        impl<M, $($name: Project<M>),+> Project<M> for ($($name,)+) {
+            type Output = ($($name::Output,)+);
+
+            #[allow(non_snake_case)]
+            fn operands(&self, out: &mut Vec<Operand>) {
+                let ($($name,)+) = self;
+                $($name.operands(out);)+
+            }
+
+            fn decode(row: &BTreeMap<String, Value>, at: &mut usize) -> Result<Self::Output> {
+                Ok(($($name::decode(row, at)?,)+))
+            }
+        }
+    };
+}
+
+project_tuple!(A, B);
+project_tuple!(A, B, C);
+project_tuple!(A, B, C, D);
+project_tuple!(A, B, C, D, E);
+project_tuple!(A, B, C, D, E, F);
 
 #[derive(Clone, Copy, Debug)]
 enum CmpOp {
@@ -304,12 +716,12 @@ impl CmpOp {
 
 #[derive(Clone, Debug)]
 enum ExprNode {
-    Cmp(&'static str, CmpOp, Value),
-    In(&'static str, Vec<Value>),
-    IsNull(&'static str),
-    IsNotNull(&'static str),
-    Like(&'static str, String),
-    ILike(&'static str, String),
+    Cmp(Operand, CmpOp, Value),
+    In(Operand, Vec<Value>),
+    IsNull(Operand),
+    IsNotNull(Operand),
+    Like(Operand, String),
+    ILike(Operand, String),
     And(Box<ExprNode>, Box<ExprNode>),
     Or(Box<ExprNode>, Box<ExprNode>),
     Not(Box<ExprNode>),
@@ -353,7 +765,7 @@ impl ExprNode {
         match self {
             ExprNode::Cmp(col, op, val) => {
                 binds.push(val.clone());
-                push_quoted(buf, d, col);
+                col.write(buf, d);
                 buf.push(' ');
                 buf.push_str(op.as_sql());
                 buf.push(' ');
@@ -364,7 +776,7 @@ impl ExprNode {
                     buf.push_str("1 = 0");
                     return;
                 }
-                push_quoted(buf, d, col);
+                col.write(buf, d);
                 buf.push_str(" IN (");
                 for (i, v) in vals.iter().enumerate() {
                     if i > 0 {
@@ -376,23 +788,23 @@ impl ExprNode {
                 buf.push(')');
             }
             ExprNode::IsNull(col) => {
-                push_quoted(buf, d, col);
+                col.write(buf, d);
                 buf.push_str(" IS NULL");
             }
             ExprNode::IsNotNull(col) => {
-                push_quoted(buf, d, col);
+                col.write(buf, d);
                 buf.push_str(" IS NOT NULL");
             }
             ExprNode::Like(col, pat) => {
                 binds.push(Value::Text(pat.clone()));
-                push_quoted(buf, d, col);
+                col.write(buf, d);
                 buf.push_str(" LIKE ");
                 push_param(buf, d, binds.len());
             }
             ExprNode::ILike(col, pat) => {
                 binds.push(Value::Text(pat.to_lowercase()));
                 buf.push_str("LOWER(");
-                push_quoted(buf, d, col);
+                col.write(buf, d);
                 buf.push_str(") LIKE ");
                 push_param(buf, d, binds.len());
                 buf.push_str(" ESCAPE '\\'");
@@ -442,7 +854,7 @@ impl<M> Clone for Expr<M> {
 }
 
 impl<M> Expr<M> {
-    fn cmp(col: &'static str, op: CmpOp, val: Value) -> Self {
+    fn cmp(col: Operand, op: CmpOp, val: Value) -> Self {
         Self {
             node: ExprNode::Cmp(col, op, val),
             _marker: PhantomData,
@@ -473,7 +885,7 @@ impl<M> Expr<M> {
 
 /// Type-safe `ORDER BY` clause bound to model `M`.
 pub struct OrderBy<M> {
-    column: &'static str,
+    column: Operand,
     direction: Direction,
     _marker: PhantomData<fn() -> M>,
 }
@@ -490,7 +902,7 @@ impl<M> std::fmt::Debug for OrderBy<M> {
 impl<M> Clone for OrderBy<M> {
     fn clone(&self) -> Self {
         Self {
-            column: self.column,
+            column: self.column.clone(),
             direction: self.direction.clone(),
             _marker: PhantomData,
         }
@@ -651,10 +1063,7 @@ impl<M: Model> QueryBuilder<M> {
         Ok(count > 0)
     }
 
-    /// Compiles a dialect-specific `SELECT` command (SQLite, PostgreSQL, or MSSQL)
-    /// into a single pre-sized buffer with minimal allocations.
     pub fn build_select(&self, d: Dialect, tenant: &TenantContext) -> Result<Command> {
-        use std::fmt::Write as _;
         let mut sql = String::with_capacity(64 + M::META.columns.len() * 18);
         sql.push_str("SELECT ");
         for (i, c) in M::META.columns.iter().enumerate() {
@@ -663,6 +1072,32 @@ impl<M: Model> QueryBuilder<M> {
             }
             push_quoted(&mut sql, d, c.name);
         }
+        self.finish_select(sql, d, tenant)
+    }
+
+    pub fn build_project<P: Project<M>>(
+        &self,
+        projection: &P,
+        d: Dialect,
+        tenant: &TenantContext,
+    ) -> Result<Command> {
+        let mut operands = Vec::new();
+        projection.operands(&mut operands);
+        let mut sql = String::with_capacity(64 + operands.len() * 24);
+        sql.push_str("SELECT ");
+        for (i, operand) in operands.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            operand.write(&mut sql, d);
+            sql.push_str(" AS ");
+            push_quoted(&mut sql, d, &format!("c{i}"));
+        }
+        self.finish_select(sql, d, tenant)
+    }
+
+    fn finish_select(&self, mut sql: String, d: Dialect, tenant: &TenantContext) -> Result<Command> {
+        use std::fmt::Write as _;
         sql.push_str(" FROM ");
         if matches!(tenant, TenantContext::Global | TenantContext::Field(_)) {
             push_quoted(&mut sql, d, M::META.table);
@@ -679,7 +1114,7 @@ impl<M: Model> QueryBuilder<M> {
                 if i > 0 {
                     sql.push_str(", ");
                 }
-                push_quoted(&mut sql, d, o.column);
+                o.column.write(&mut sql, d);
                 sql.push_str(match o.direction {
                     Direction::Asc => " ASC",
                     Direction::Desc => " DESC",

@@ -256,6 +256,24 @@ impl Session<'_> {
         rows.first().map(M::from_row).transpose()
     }
 
+    pub fn project<M: Model, P: Project<M>>(
+        &mut self,
+        query: &QueryBuilder<M>,
+        projection: &P,
+    ) -> Result<Vec<P::Output>> {
+        let command = query.build_project(projection, self.dialect(), &self.scope::<M>())?;
+        let rows = self
+            .engine
+            .query(&command)
+            .map_err(|e| e.enrich_with_model(&M::META))?;
+        rows.iter()
+            .map(|row| {
+                let mut at = 0;
+                P::decode(row, &mut at)
+            })
+            .collect()
+    }
+
     pub fn count<M: Model>(&mut self, query: &QueryBuilder<M>) -> Result<u64> {
         let command = query.build_count(self.dialect(), &self.scope::<M>())?;
         let rows = self

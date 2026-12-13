@@ -145,3 +145,22 @@ async fn bridge_mode_on_postgres() {
     assert!(ra.user.first(|u| u.name.eq("b-a")).await.unwrap().is_none());
     assert!(Arc::ptr_eq(&ra, &tenants.repo::<MyRepo>(&a).await.unwrap()));
 }
+
+#[tokio::test]
+async fn shared_mode_on_postgres() {
+    let Ok(url) = std::env::var("DX_REPO_PG_URL") else {
+        return;
+    };
+    let db = Db::connect(&url).await.unwrap();
+    let tenants = Tenants::new(db, Tenancy::Field).unwrap();
+    let suffix = std::process::id();
+    let a = format!("t_a_{suffix}");
+    let b = format!("t_b_{suffix}");
+    let ra = tenants.repo::<MyRepo>(&a).await.unwrap();
+    let rb = tenants.repo::<MyRepo>(&b).await.unwrap();
+    business(&ra, &a).await.unwrap();
+    business(&rb, &b).await.unwrap();
+    assert!(ra.user.first(|u| u.name.eq(format!("{b}-a"))).await.unwrap().is_none());
+    assert!(ra.user.to_list().await.unwrap().iter().all(|u| u.tenant == a));
+    assert!(Arc::ptr_eq(&ra, &tenants.repo::<MyRepo>(&a).await.unwrap()));
+}

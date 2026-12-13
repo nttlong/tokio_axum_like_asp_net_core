@@ -82,8 +82,47 @@ fn index_name(prefix: &str, table: &str, columns: &[String]) -> String {
     format!("{}_{hash:08x}", &full[..cut])
 }
 
+enum ComputedPart {
+    Field(Ident),
+    Lit(LitStr),
+}
+
+struct ComputedOption {
+    name: Ident,
+    parts: Vec<ComputedPart>,
+}
+
+fn parse_computed(name: Ident, expr: syn::Expr) -> syn::Result<ComputedOption> {
+    let syn::Expr::Call(call) = &expr else {
+        return Err(syn::Error::new_spanned(&expr, "expected concat(field, \" \", other_field)"));
+    };
+    let is_concat = matches!(&*call.func, syn::Expr::Path(p) if p.path.is_ident("concat"));
+    if !is_concat {
+        return Err(syn::Error::new_spanned(&call.func, "only concat(...) is supported in computed(...)"));
+    }
+    let mut parts = Vec::new();
+    for arg in &call.args {
+        match arg {
+            syn::Expr::Path(p) if p.path.get_ident().is_some() => {
+                parts.push(ComputedPart::Field(p.path.get_ident().unwrap().clone()));
+            }
+            syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) => {
+                parts.push(ComputedPart::Lit(lit.clone()));
+            }
+            other => {
+                return Err(syn::Error::new_spanned(other, "concat(...) takes field names and string literals"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(syn::Error::new_spanned(call, "concat(...) needs at least one part"));
+    }
+    Ok(ComputedOption { name, parts })
+}
+
 #[derive(Default)]
 struct Options {
+    computed: Vec<ComputedOption>,
     indexes: Vec<IndexOption>,
     column: Option<String>,
     table: Option<String>,
@@ -126,6 +165,17 @@ fn options(attrs: &[syn::Attribute]) -> syn::Result<Options> {
                 } else {
                     o.index = true;
                 }
+            } else if m.path.is_ident("computed") {
+                m.parse_nested_meta(|cm| {
+                    let name = cm
+                        .path
+                        .get_ident()
+                        .cloned()
+                        .ok_or_else(|| cm.error("expected computed(name = concat(...))"))?;
+                    let expr: syn::Expr = cm.value()?.parse()?;
+                    o.computed.push(parse_computed(name, expr)?);
+                    Ok(())
+                })?;
             } else if m.path.is_ident("fk") {
                 let mut fk = FkOption::default();
                 m.parse_nested_meta(|fm| {
@@ -309,6 +359,7 @@ fn derive_model(d: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let mut col_fields = Vec::new();
     let mut col_inits = Vec::new();
     let mut field_columns = std::collections::BTreeMap::new();
+    let mut text_fields = std::collections::BTreeSet::new();
     for (i, f) in fields.iter().enumerate() {
         let id = f.ident.as_ref().unwrap();
         let field = id.to_string();
@@ -325,6 +376,12 @@ fn derive_model(d: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
         let (ty, nullable) = type_info(&f.ty)?;
         field_columns.insert(field.clone(), col.clone());
+        if !o.computed.is_empty() {
+            return Err(syn::Error::new_spanned(f, "computed(...) belongs on the struct, not on a field"));
+        }
+        if ty.to_string() == quote!(::dx::DataType::Text).to_string() {
+            text_fields.insert(field.clone());
+        }
         if o.primary {
             primary += 1;
             if nullable {
@@ -434,6 +491,31 @@ fn derive_model(d: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
         let unique = index.unique;
         index_defs.push(quote!(::dx::IndexDef{name:#name,columns:&[#(#columns),*],unique:#unique}));
+    }
+    for computed in &o.computed {
+        let field = computed.name.to_string();
+        if field_columns.contains_key(&field) || !names.insert(format!("computed:{field}")) {
+            return Err(syn::Error::new(computed.name.span(), format!("`{field}` is already a field or computed column")));
+        }
+        let mut parts = Vec::new();
+        for part in &computed.parts {
+            match part {
+                ComputedPart::Field(ident) => {
+                    let key = ident.to_string();
+                    let column = field_columns.get(&key).ok_or_else(|| {
+                        syn::Error::new(ident.span(), format!("`{ident}` is not a field of this model"))
+                    })?;
+                    if !text_fields.contains(&key) {
+                        return Err(syn::Error::new(ident.span(), format!("`{ident}` must be a String field to be used in concat(...)")));
+                    }
+                    parts.push(quote!(::dx::Part::Col(#column)));
+                }
+                ComputedPart::Lit(lit) => parts.push(quote!(::dx::Part::Lit(#lit))),
+            }
+        }
+        let id = &computed.name;
+        col_fields.push(quote!(pub #id: ::dx::Computed<#name>));
+        col_inits.push(quote!(#id: ::dx::Computed::from_parts(&[#(#parts),*])));
     }
     let count = fields.len();
     let vis = &d.vis;
