@@ -6,3 +6,7 @@
 
 # Build output
 target/
+
+# Local-only files
+*.exe
+/docker/tt.txt
